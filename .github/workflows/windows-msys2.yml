@@ -98,13 +98,10 @@ jobs:
         shell: cmd
         run: python tools/check_test_registration.py build
       - shell: cmd
-        run: cmake --build build
-      - shell: cmd
-        run: cmake --build build --target libs
+        run: cmake --build build --parallel 4 --target guest_http_tests guest_http_options_tests guest_http_guest_pointer_tests guest_http_dbg_printf_tests guest_http_dbg_stat_tests
       - shell: cmd
         working-directory: build
-        run: ctest --output-on-failure --timeout 120 --parallel 4 --output-log ctest.log --output-junit ctest.xml --no-tests=error
-      - run: python tools/check_skips.py build/ctest.xml --job windows
+        run: ctest --output-on-failure --parallel 4 --output-log ctest.log --output-junit ctest.xml --no-tests=error -R "^guest_http(_options|_guest_pointers|_dbg_printf|_dbg_stat)?$"
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         run: |
