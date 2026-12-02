@@ -1,6 +1,9 @@
 name: Windows MSYS2
 
 on:
+  push:
+    branches:
+      - ci/libscehttp-diagnostics-windows
   schedule:
     - cron: '23 8 * * *'
   workflow_dispatch:
