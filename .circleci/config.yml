@@ -52,7 +52,8 @@ jobs:
               test "$(git rev-parse HEAD)" = "$revision"
               git show -s --format='%H %s' | tee "/tmp/anyps5-results/$label-commit.txt"
               git submodule sync --recursive
-              git submodule update --init --recursive --depth 1 --jobs 8
+              timeout 8m git -c url.https://github.com/lemenkov/libyuv.git.insteadOf=https://chromium.googlesource.com/libyuv/libyuv \
+                submodule update --init --recursive --depth 1 --jobs 8
               execution_tests=$(for name in ExtraMipColorTarget ImageBy ImageLevelsPastChain ImageResinfoDimension ViewPastLastMip; do
                 if test -f "core/libs/prx/libSceAgcDriver/tests/execution/$name.cpp"; then printf '%s\n' "$name"; fi
               done | paste -sd ';')
