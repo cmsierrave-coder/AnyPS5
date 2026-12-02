@@ -2894,17 +2894,24 @@ public:
                 continue;
             }
             GuestLayer current{resource.baseAddress + geometry.GuestLayerOffset(layer), geometry.layerBytes, resource.tileMode, resource.pipeBankXor, geometry.thick, GuestMemory::CollectWrites(resource.baseAddress + geometry.GuestLayerOffset(layer), static_cast<std::size_t>(geometry.layerBytes))};
-            current.uncommitted = current.generation == 0 && GuestMemory::CommittedRanges(current.address, static_cast<std::size_t>(current.bytes)).empty();
-            const bool unchanged = current.uncommitted ? held.uncommitted : held.generation != 0 && GuestMemory::UnchangedSince(current.address, static_cast<std::size_t>(current.bytes), held.generation);
+            if (current.generation == 0) {
+                current.committed = GuestMemory::CommittedRanges(current.address, static_cast<std::size_t>(current.bytes));
+                current.uncommitted = current.committed.empty();
+            }
+            const bool unchanged = current.uncommitted ? held.uncommitted
+                : current.generation != 0 ? (held.generation != 0 && GuestMemory::UnchangedSince(current.address, static_cast<std::size_t>(current.bytes), held.generation))
+                : (!held.uncommitted && held.generation == 0 && held.committed == current.committed && held.snapshot.size() == current.bytes && GuestMemory::EqualsCommitted(current.address, held.snapshot));
             if (surface.image == VK_NULL_HANDLE && held.address == current.address && held.bytes == current.bytes && held.tileMode == current.tileMode && held.pipeBankXor == current.pipeBankXor && held.thick == current.thick && !Recorder::SnapshotWriteOverlaps(current.address, static_cast<std::size_t>(current.bytes)) && unchanged) {
                 held.generation = current.generation;
                 continue;
             }
             auto upload = std::make_shared<Buffer>(context, static_cast<std::size_t>(geometry.layerBytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-            GuestMemory::ReadCommitted(current.address, upload->Bytes().first(static_cast<std::size_t>(geometry.layerBytes)));
+            const auto uploaded = upload->Bytes().first(static_cast<std::size_t>(geometry.layerBytes));
+            GuestMemory::ReadCommitted(current.address, uploaded);
+            if (current.generation == 0 && !current.uncommitted) current.snapshot.assign(uploaded.begin(), uploaded.end());
             uploads.push_back(std::move(upload));
             uploadLayers.push_back(layer);
-            uploadGuest.push_back(current);
+            uploadGuest.push_back(std::move(current));
         }
         if (!copiedLayers.empty() || !uploads.empty()) {
             if (staging != nullptr && allocatedStagingBytes > staging->Size()) {
@@ -2931,7 +2938,7 @@ public:
             for (std::size_t index = 0; index < uploadLayers.size(); ++index) {
                 const auto layer = uploadLayers[index];
                 surfaceLayers[layer] = {};
-                guestLayers[layer] = uploadGuest[index];
+                guestLayers[layer] = std::move(uploadGuest[index]);
             }
         }
         const auto viewLayers = viewType == VK_IMAGE_VIEW_TYPE_2D ? 1u : requested - baseLayer;
@@ -2962,6 +2969,8 @@ private:
         bool thick = false;
         std::uint64_t generation = 0;
         bool uncommitted = false;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
+        std::vector<std::byte> snapshot;
     };
 
     VkImage image = VK_NULL_HANDLE;

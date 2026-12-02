@@ -3208,6 +3208,7 @@ bool UnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t gene
 }
 
 bool UnchangedSinceAll(std::span<const UnchangedQuery> queries) {
+    if (queries.empty()) return true;
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();

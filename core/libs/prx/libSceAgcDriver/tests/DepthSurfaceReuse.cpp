@@ -1197,6 +1197,7 @@ void TestD16DepthConvertEdgeCases(const Context& context) {
     imageReads.clear();
     Require(lookup(only, {base, FormatR16Unorm, 256, 256, TileDepth64KB, Type2DArray, 2}) != nullptr, "the initial 3-layer mixed DepthPlaneCopy lookup did not succeed");
     Require(dispatches == 3u && imageReads.size() == 2u && imageReads[0].first == layer0Image && imageReads[1].first == layer2Image, "the initial 3-layer mixed DepthPlaneCopy lookup did not populate all three layers");
+    block.Write(static_cast<std::size_t>(stride));
     AgcDriver::GuestMemory::MarkWritten(base + stride, static_cast<std::size_t>(stride));
     AgcDriver::GuestMemory::BumpCollectEpoch();
     DepthSurfaceView(only, {base + 2u * stride, 0, {256, 256}, VK_FORMAT_D16_UNORM_S8_UINT, 1.0f, 0});
