@@ -3,10 +3,19 @@
 
 #include "SceTypes.hpp"
 #include "prx/libSceHttp/src/Cookies.hpp"
+#include <cstddef>
 #include <optional>
 #include <string>
 
+enum class HttpObjectKind { Template, Connection, Request };
+
+struct HttpObjectCounts {
+    std::size_t connections = 0;
+    std::size_t requests = 0;
+};
+
 struct HttpOptions {
+    HttpObjectKind kind = HttpObjectKind::Template;
     bool autoRedirect = true;
     bool authEnabled = false;
     int cookieEnabled = 0;
@@ -27,8 +36,9 @@ void RemoveHttpContext(int contextId);
 bool HttpInitialised();
 bool IsHttpContext(int contextId);
 void AddHttpTemplate(int templateId, int contextId);
-void AddHttpChild(int id, int parentId);
+void AddHttpChild(int id, int parentId, HttpObjectKind kind);
 void RemoveHttpObject(int id);
+HttpObjectCounts GetHttpObjectCounts();
 std::optional<HttpOptions> FindHttpOptions(int id);
 bool SetHttpOption(int id, bool HttpOptions::*option, bool enable);
 bool SetHttpCookieEnabled(int id, int enable);

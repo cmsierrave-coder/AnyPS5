@@ -54,15 +54,27 @@ void AddHttpTemplate(int templateId, int contextId) {
     g_objectOptions[templateId] = options;
 }
 
-void AddHttpChild(int id, int parentId) {
+void AddHttpChild(int id, int parentId, HttpObjectKind kind) {
     std::lock_guard lock(g_optionsMutex);
     const auto parent = g_objectOptions.find(parentId);
-    g_objectOptions[id] = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
+    auto options = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
+    options.kind = kind;
+    g_objectOptions[id] = std::move(options);
 }
 
 void RemoveHttpObject(int id) {
     std::lock_guard lock(g_optionsMutex);
     g_objectOptions.erase(id);
+}
+
+HttpObjectCounts GetHttpObjectCounts() {
+    std::lock_guard lock(g_optionsMutex);
+    HttpObjectCounts counts;
+    for (const auto& entry : g_objectOptions) {
+        counts.connections += entry.second.kind == HttpObjectKind::Connection;
+        counts.requests += entry.second.kind == HttpObjectKind::Request;
+    }
+    return counts;
 }
 
 std::optional<HttpOptions> FindHttpOptions(int id) {
