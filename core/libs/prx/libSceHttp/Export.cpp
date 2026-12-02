@@ -1,5 +1,7 @@
 #include "prx/libSceHttp/include/Http.hpp"
 #include <cerrno>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdint>
 #include <cstddef>
 #ifdef _WIN32
@@ -114,6 +116,39 @@ static std::unordered_map<int, uint64_t> g_contextPoolSizes;
 static std::unordered_map<int, std::pair<int, int>> g_contextRegisteredIds;
 static std::unordered_map<HttpEpollHandle, std::shared_ptr<HttpEpoll>> g_epolls;
 
+enum class HttpDebugReport { All, Connection, Request, MemoryPool };
+
+static void PrintHttpDebugReport(HttpDebugReport report) {
+    const bool all = report == HttpDebugReport::All;
+    const bool showPool = all || report == HttpDebugReport::MemoryPool;
+    HttpObjectCounts counts;
+    std::uint64_t poolCapacity = 0;
+    {
+        std::lock_guard lock(g_stateMutex);
+        if (showPool) {
+            constexpr auto MaxCapacity = std::numeric_limits<std::uint64_t>::max();
+            for (const auto& entry : g_contextPoolSizes) {
+                if (entry.second > MaxCapacity - poolCapacity) {
+                    poolCapacity = MaxCapacity;
+                    break;
+                }
+                poolCapacity += entry.second;
+            }
+        }
+        if (report != HttpDebugReport::MemoryPool) counts = GetHttpObjectCounts();
+    }
+    static std::mutex outputMutex;
+    std::lock_guard lock(outputMutex);
+    if (all) std::fputs("**** libhttp debug information ****\n\n", stdout);
+    if (showPool) std::printf("MEMORY POOL\n current      max\n00000000 %08" PRIx64 "\n", poolCapacity);
+    if (all) std::fputs("\nCONNECTION\n", stdout);
+    if (all || report == HttpDebugReport::Connection)
+        std::printf("num. of active connection = %zu\n", counts.connections);
+    if (all) std::fputs("\nREQUEST\n", stdout);
+    if (all || report == HttpDebugReport::Request)
+        std::printf("num. of current request = %zu\n", counts.requests);
+}
+
 static std::shared_ptr<HttpEpoll> FindEpoll(HttpEpollHandle eh) {
     const auto it = g_epolls.find(eh);
     return it == g_epolls.end() ? nullptr : it->second;
@@ -174,7 +209,7 @@ int APS5_VABI sceHttpCreateConnection(int tmpl_id, const char* server_name, cons
     (void)port;
     (void)enable_keep_alive;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, tmpl_id);
+    AddHttpChild(id, tmpl_id, HttpObjectKind::Connection);
     return id;
 }
 
@@ -182,7 +217,7 @@ int APS5_VABI sceHttpCreateConnectionWithURL(int tmpl_id, const char* url, int e
     (void)url;
     (void)enable_keep_alive;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, tmpl_id);
+    AddHttpChild(id, tmpl_id, HttpObjectKind::Connection);
     return id;
 }
 
@@ -206,7 +241,7 @@ int APS5_VABI sceHttpCreateRequest(int conn_id, int method, const char* path, ui
     (void)path;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
@@ -215,7 +250,7 @@ int APS5_VABI sceHttpCreateRequestWithURL2(int conn_id, const char* method, cons
     (void)url;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
@@ -454,7 +489,7 @@ int APS5_VABI sceHttpCreateRequestWithURL(int conn_id, int method, const char* u
     (void)url;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
@@ -564,7 +599,7 @@ int APS5_VABI sceHttpCreateRequest2(int conn_id, const char* method, const char*
     (void)path;
     (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
-    AddHttpChild(id, conn_id);
+    AddHttpChild(id, conn_id, HttpObjectKind::Request);
     return id;
 }
 
@@ -684,24 +719,20 @@ int APS5_VABI sceHttpDbgSetPrintf(void) {
     return 0;
 }
 
-int APS5_VABI sceHttpDbgShowStat(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI sceHttpDbgShowStat(void) {
+    PrintHttpDebugReport(HttpDebugReport::All);
 }
 
-int APS5_VABI sceHttpDbgShowConnectionStat(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI sceHttpDbgShowConnectionStat(void) {
+    PrintHttpDebugReport(HttpDebugReport::Connection);
 }
 
-int APS5_VABI sceHttpDbgShowRequestStat(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI sceHttpDbgShowRequestStat(void) {
+    PrintHttpDebugReport(HttpDebugReport::Request);
 }
 
-int APS5_VABI sceHttpDbgShowMemoryPoolStat(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI sceHttpDbgShowMemoryPoolStat(void) {
+    PrintHttpDebugReport(HttpDebugReport::MemoryPool);
 }
 
 int APS5_VABI sceHttpDbgGetConnectionStat(std::int32_t connectionId, HttpConnectionStat* stat) {
