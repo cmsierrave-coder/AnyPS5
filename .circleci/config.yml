@@ -1,0 +1,99 @@
+version: 2.1
+
+jobs:
+  linux-agc:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 3G
+      ANYPS5_REQUIRE_VULKAN: "1"
+      ANYPS5_NO_SHADER_CACHE: "1"
+      VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+      VK_LOADER_DEBUG: layer
+      XDG_RUNTIME_DIR: /tmp/anyps5-runtime
+    steps:
+      - checkout
+      - run:
+          name: Install Linux and Vulkan dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales libvulkan1 mesa-vulkan-drivers vulkan-tools
+            mkdir -m 700 -p "$XDG_RUNTIME_DIR" /tmp/anyps5-results /tmp/vulkan-sdk
+            curl --fail --location --retry 3 --silent --show-error https://sdk.lunarg.com/sdk/download/1.4.335.0/linux/vulkansdk-linux-x86_64-1.4.335.0.tar.xz | tar -xJ -C /tmp/vulkan-sdk --strip-components=1
+            sdk=/tmp/vulkan-sdk/x86_64
+            icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+            test -n "$icd"
+            test -f "$sdk/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+            printf 'export VK_DRIVER_FILES=%q\nexport VK_LAYER_PATH=%q\nexport LD_LIBRARY_PATH=%q:$LD_LIBRARY_PATH\n' \
+              "$icd" "$sdk/share/vulkan/explicit_layer.d" "$sdk/lib" >> "$BASH_ENV"
+      - restore_cache:
+          keys:
+            - anyps5-agc-linux-28176-v1
+      - run:
+          name: Verify Vulkan device and validation layer
+          command: |
+            vulkaninfo --summary > /tmp/anyps5-results/vulkan.log 2>&1
+            grep -E 'deviceName|driverInfo|VK_LAYER_KHRONOS_validation' /tmp/anyps5-results/vulkan.log | tail -15
+            grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' /tmp/anyps5-results/vulkan.log >/dev/null
+      - run:
+          name: Build and test main and PR head on Lavapipe
+          no_output_timeout: 20m
+          command: |
+            head=d8748db673262828db279f94810338f71749f367
+            main=b396d834cb056942228760fd66ccda09d07ea6e1
+            git fetch --no-tags https://github.com/boykopovar/AnyPS5.git "$main"
+            pattern='extra_mip|image_by|image_levels_past|image_resinfo|view_past_last|texture_mip_chain|texture_tiling|^agc_driver_graphics|^agc_driver_recorder$|shader_disk_cache|shader_memory|^agc_driver_key_miss$'
+            run_revision() {
+              label=$1
+              revision=$2
+              git checkout --detach "$revision"
+              test "$(git rev-parse HEAD)" = "$revision"
+              git show -s --format='%H %s' | tee "/tmp/anyps5-results/$label-commit.txt"
+              git submodule sync --recursive
+              git submodule update --init --recursive --depth 1 --jobs 8
+              execution_tests=$(for name in ExtraMipColorTarget ImageBy ImageLevelsPastChain ImageResinfoDimension ViewPastLastMip; do
+                if test -f "core/libs/prx/libSceAgcDriver/tests/execution/$name.cpp"; then printf '%s\n' "$name"; fi
+              done | paste -sd ';')
+              cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+                -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                "-DANYPS5_AGC_EXECUTION_TESTS=$execution_tests"
+              ninja -C build -t targets all > /tmp/anyps5-targets
+              mapfile -t targets < <(sed -nE 's/^(agc_driver_(extra_mip_color_target|image_by|image_levels_past_chain|image_resinfo_dimension|view_past_last_mip|graphics|recorder|key_miss)_tests|agc_shader_(disk_cache|memory)_tests|shader_memory_decoder_tolerance_tests|image_by_tests): phony$/\1/p' /tmp/anyps5-targets)
+              test -n "${targets[0]}"
+              cmake --build build --parallel 4 --target "${targets[@]}"
+              ctest --test-dir build -R "$pattern" -V --no-tests=error --timeout 240 \
+                --output-junit "/tmp/anyps5-results/$label.xml" > "/tmp/anyps5-results/$label.log" 2>&1 || echo "$?" > "/tmp/anyps5-results/$label-ctest-exit"
+              tail -55 "/tmp/anyps5-results/$label.log"
+              grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' "/tmp/anyps5-results/$label.log" >/dev/null
+              if grep -F 'was not found but was requested by env var VK_INSTANCE_LAYERS' "/tmp/anyps5-results/$label.log"; then exit 1; fi
+              rm -rf build
+            }
+            run_revision main "$main"
+            run_revision head "$head"
+            for label in main head; do
+              log="/tmp/anyps5-results/$label.log"
+              grep -oE 'VUID-[[:alnum:]_-]+|SYNC-HAZARD-[[:alnum:]_-]+' "$log" | sort -u > "/tmp/anyps5-results/$label-validation.txt" || test "$?" = 1
+              printf '%s validation lines: ' "$label"
+              grep -cE 'VUID-|SYNC-HAZARD-' "$log" || test "$?" = 1
+            done
+            comm -13 /tmp/anyps5-results/main-validation.txt /tmp/anyps5-results/head-validation.txt > /tmp/anyps5-results/new-validation.txt
+            cat /tmp/anyps5-results/new-validation.txt
+            test ! -s /tmp/anyps5-results/new-validation.txt
+            test ! -e /tmp/anyps5-results/head-ctest-exit
+      - store_test_results:
+          path: /tmp/anyps5-results
+      - store_artifacts:
+          path: /tmp/anyps5-results
+          destination: linux-agc
+      - save_cache:
+          key: anyps5-agc-linux-28176-v1
+          paths:
+            - /home/circleci/.cache/ccache
+
+workflows:
+  pr-28176-linux:
+    jobs:
+      - linux-agc
