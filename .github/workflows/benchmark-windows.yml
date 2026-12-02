@@ -1,0 +1,82 @@
+name: Benchmark Windows Uncached
+
+on:
+  push:
+    branches:
+      - benchmark_pc_vs_circleci
+    paths:
+      - .github/workflows/benchmark-windows.yml
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark-windows-latest:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out submodules
+        shell: bash
+        run: git submodule update --init --recursive --depth 1 --jobs 8
+      - name: Use the CA bundle of Git for Windows
+        shell: bash
+        run: |
+          for prefix in ucrt64 mingw64; do
+            bundle="C:/Program Files/Git/$prefix/etc/ssl/certs/ca-bundle.crt"
+            if [ -f "$bundle" ]; then echo "SSL_CERT_FILE=$bundle" >> "$GITHUB_ENV"; exit 0; fi
+          done
+      - id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Add MSYS2 UCRT64 to PATH
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:MSYS2_LOCATION\ucrt64\bin"
+      - name: Benchmark clean uncached build (libSceNgs2.native + libSceHttp + tests)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $ram = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 2)
+          Write-Host "=== GITHUB ACTIONS WINDOWS HOST INFO ==="
+          Write-Host "CPU: $($cpu.Name)"
+          Write-Host "Cores/Threads: $($cpu.NumberOfCores)C / $($cpu.NumberOfLogicalProcessors)T"
+          Write-Host "RAM: $ram GB"
+          Write-Host "Compiler: $((& g++ --version | Select-Object -First 1))"
+          Write-Host "CMake: $((& cmake --version | Select-Object -First 1))"
+          Write-Host "Ninja: $((& ninja --version))"
+
+          $swConf = [System.Diagnostics.Stopwatch]::StartNew()
+          & cmake -S . -B build-bench -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON `
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ `
+            "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $swConf.Stop()
+
+          $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
+          & cmake --build build-bench --parallel $cpu.NumberOfLogicalProcessors --target `
+            libSceNgs2.native libSceHttp `
+            ngs2_render_tests ngs2_custom_tests ngs2_filter_tests ngs2_atrac9_tests ngs2_threads_tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $swBuild.Stop()
+
+          $confS = [math]::Round($swConf.Elapsed.TotalSeconds, 2)
+          $buildS = [math]::Round($swBuild.Elapsed.TotalSeconds, 2)
+          $totalS = [math]::Round($confS + $buildS, 2)
+          Write-Host "=== GITHUB ACTIONS WINDOWS BENCHMARK ==="
+          Write-Host "CPU: $($cpu.Name)"
+          Write-Host "Cores_Threads: $($cpu.NumberOfCores)C / $($cpu.NumberOfLogicalProcessors)T"
+          Write-Host "RAM_GB: $ram"
+          Write-Host "Configure_sec: $confS"
+          Write-Host "Build_sec: $buildS"
+          Write-Host "Total_sec: $totalS"
