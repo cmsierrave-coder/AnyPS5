@@ -1,0 +1,45 @@
+name: AGC Linux Focused Tests
+
+on:
+  push:
+    branches: [ci/agc-driver-texture-cache-fix-linux]
+  workflow_dispatch:
+
+jobs:
+  linux-agc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev libvulkan-dev mesa-vulkan-drivers vulkan-tools locales
+      - name: Submodules
+        run: git submodule update --init --recursive --depth 1 --jobs 8
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: agc-linux-ccache-${{ hashFiles('.gitmodules') }}-${{ github.sha }}
+          restore-keys: |
+            agc-linux-ccache-${{ hashFiles('.gitmodules') }}-
+            agc-linux-ccache-
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack'
+      - name: Build focused AGC tests
+        run: |
+          cmake --build build --parallel --target agc_driver_graphics_tests agc_driver_recorder_tests
+      - name: Run focused AGC tests
+        env:
+          ANYPS5_REQUIRE_VULKAN: "1"
+          ANYPS5_NO_SHADER_CACHE: "1"
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^(agc_driver_graphics|agc_driver_graphics_maps_fallback|agc_driver_recorder)$' -V
