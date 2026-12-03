@@ -23,7 +23,10 @@ jobs:
             - anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
       - run:
           name: Check out dependencies
-          command: git submodule update --init --recursive --depth 1 --jobs 8
+          command: |
+            git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60 \
+              -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git \
+              submodule update --init --recursive --depth 1 --jobs 8
       - run:
           name: Configure AnyPS5
           command: |
