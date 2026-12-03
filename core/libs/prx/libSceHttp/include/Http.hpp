@@ -104,10 +104,10 @@ int APS5_VABI sceHttpAuthCacheImport(int contextId, const void* buffer, std::siz
 int APS5_VABI sceHttpAuthCacheExport(int contextId, void* buffer, std::size_t size, std::size_t* requiredSize);
 int APS5_VABI sceHttpDbgEnableProfile(void);
 int APS5_VABI sceHttpDbgSetPrintf(void);
-int APS5_VABI sceHttpDbgShowStat(void);
+void APS5_VABI sceHttpDbgShowStat(void);
 int APS5_VABI sceHttpGetMemoryPoolStats(int contextId, HttpMemoryPoolStats* stats);
-int APS5_VABI sceHttpDbgShowConnectionStat(void);
-int APS5_VABI sceHttpDbgShowRequestStat(void);
+void APS5_VABI sceHttpDbgShowConnectionStat(void);
+void APS5_VABI sceHttpDbgShowRequestStat(void);
 void APS5_VABI sceHttpDbgShowMemoryPoolStat(void);
 int APS5_VABI sceHttpDbgGetConnectionStat(std::int32_t connectionId, HttpConnectionStat* stat);
 int APS5_VABI sceHttpDbgGetRequestStat(std::int32_t requestId, HttpRequestStat* stat);
