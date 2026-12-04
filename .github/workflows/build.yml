@@ -53,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           baseline=5cbfc40b5a6741a2952beec9d792b186563d76e5
-          candidate=c2d4e4804dd60d0b3b6f93a4d960f07f89661a30
+          candidate=f66aecf804b0b066370cce141da33aebec19c853
           git fetch --no-tags https://github.com/boykopovar/AnyPS5.git "$baseline"
           git fetch --no-tags origin refs/heads/codex/gfx1013-reference-review
           common='^(shader_memory_decoder_tolerance|agc_decoder_encoding_coverage|agc_decoder_modifiers|agc_driver_lds_src2)$'
