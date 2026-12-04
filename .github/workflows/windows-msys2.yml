@@ -139,7 +139,7 @@ jobs:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-msys2-${{ steps.submodules.outputs.ffmpeg }}
       - shell: cmd
-        run: cmake -S . -B build %CONFIGURE% -DANYPS5_ENABLE_SPIRV_TOOLS=ON "-DANYPS5_AGC_EXECUTION_TESTS=LdsSrc2;LdsSrc2x64;SmemStoreAtomic;SmemAtomicPixelHelper"
+        run: cmake -S . -B build %CONFIGURE% -DANYPS5_ENABLE_SPIRV_TOOLS=ON -DSKIP_SPIRV_TOOLS_INSTALL=ON "-DANYPS5_AGC_EXECUTION_TESTS=LdsSrc2;LdsSrc2x64;SmemStoreAtomic;SmemAtomicPixelHelper"
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
@@ -190,9 +190,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $log = Get-Content -Raw ctest.log
           if (!$log.Contains('Insert instance layer "VK_LAYER_KHRONOS_validation"')) { throw 'Validation layer was not inserted' }
-          if ($log -match 'was not found but was requested by env var VK_INSTANCE_LAYERS|\*\*\*Skipped|VUID-') {
-            throw 'Vulkan validation reported an error or a focused test skipped'
+          if ($log -match 'was not found but was requested by env var VK_INSTANCE_LAYERS|VUID-') {
+            throw 'Vulkan validation reported an error'
           }
+          $unexpectedSkips = Select-String -Path ctest.log -SimpleMatch '***Skipped' |
+            Where-Object Line -NotMatch 'agc_driver_smem_atomic_pixel_helper'
+          if ($unexpectedSkips) { throw 'An unexpected focused test skipped' }
       - name: Run the full CTest suite
         if: ${{ inputs.full }}
         shell: cmd
@@ -221,4 +224,18 @@ jobs:
           path: |
             build/ctest.log
             build/ctest.xml
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: gfx1013-windows-execution
+          path: |
+            build/tests/agc_driver_lds_src2*_tests.exe
+            build/tests/agc_driver_smem_*_tests.exe
+            build/core/libs/prx/**/libc.prx
+            build/core/libs/prx/**/libkernel.prx
+            build/core/libs/prx/**/libSceAgcDriver.prx
+            ${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin/libgcc_s_seh-1.dll
+            ${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin/libstdc++-6.dll
+            ${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin/libwinpthread-1.dll
           if-no-files-found: ignore

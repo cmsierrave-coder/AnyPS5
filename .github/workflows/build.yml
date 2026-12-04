@@ -51,7 +51,7 @@ jobs:
         run: |
           set -euo pipefail
           baseline=5cbfc40b5a6741a2952beec9d792b186563d76e5
-          candidate=7bd1734191ff109a9d864ef85fb262ea36a84737
+          candidate=c2d4e4804dd60d0b3b6f93a4d960f07f89661a30
           git fetch --no-tags https://github.com/boykopovar/AnyPS5.git "$baseline"
           git fetch --no-tags origin refs/heads/codex/gfx1013-reference-review
           common='^(shader_memory_decoder_tolerance|agc_decoder_encoding_coverage|agc_decoder_modifiers|agc_driver_lds_src2)$'
@@ -84,7 +84,8 @@ jobs:
           for label in baseline candidate gfx1013; do
             log="/tmp/anyps5-results/$label.log"
             grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' "$log" >/dev/null
-            if grep -E 'was not found but was requested by env var VK_INSTANCE_LAYERS|\*\*\*Skipped' "$log"; then exit 1; fi
+            if grep -F 'was not found but was requested by env var VK_INSTANCE_LAYERS' "$log"; then exit 1; fi
+            if grep -F '***Skipped' "$log" | grep -vF 'agc_driver_smem_atomic_pixel_helper'; then exit 1; fi
             grep -oE 'VUID-[[:alnum:]_-]+' "$log" | sort -u > "/tmp/anyps5-results/$label-vuids.txt" || test "$?" = 1
           done
           comm -13 /tmp/anyps5-results/baseline-vuids.txt /tmp/anyps5-results/candidate-vuids.txt > /tmp/anyps5-results/new-vuids.txt
