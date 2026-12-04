@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - codex/ci-gfx1013-validation
+    paths:
+      - '.circleci/config.yml'
   workflow_dispatch:
 
 permissions:
