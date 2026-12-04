@@ -1,0 +1,123 @@
+version: 2.1
+
+jobs:
+  linux-agc:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 3G
+      ANYPS5_REQUIRE_VULKAN: "1"
+      ANYPS5_NO_SHADER_CACHE: "1"
+      VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+      VK_LOADER_DEBUG: layer
+      XDG_RUNTIME_DIR: /tmp/anyps5-runtime
+    steps:
+      - checkout
+      - run:
+          name: Install Linux and Vulkan dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales libvulkan1 mesa-vulkan-drivers vulkan-tools
+            mkdir -m 700 -p "$XDG_RUNTIME_DIR" /tmp/anyps5-results /tmp/vulkan-sdk
+            curl --fail --location --retry 3 --silent --show-error https://sdk.lunarg.com/sdk/download/1.4.335.0/linux/vulkansdk-linux-x86_64-1.4.335.0.tar.xz | tar -xJ -C /tmp/vulkan-sdk --strip-components=1
+            sdk=/tmp/vulkan-sdk/x86_64
+            icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+            test -n "$icd"
+            test -f "$sdk/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+            printf 'export VK_DRIVER_FILES=%q\nexport VK_LAYER_PATH=%q\nexport LD_LIBRARY_PATH=%q:$LD_LIBRARY_PATH\n' \
+              "$icd" "$sdk/share/vulkan/explicit_layer.d" "$sdk/lib" >> "$BASH_ENV"
+      - restore_cache:
+          keys:
+            - anyps5-agc-linux-28176-v1
+      - run:
+          name: Verify Vulkan device and validation layer
+          command: |
+            vulkaninfo --summary > /tmp/anyps5-results/vulkan.log 2>&1
+            grep -E 'deviceName|driverInfo|VK_LAYER_KHRONOS_validation' /tmp/anyps5-results/vulkan.log | tail -15
+            grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' /tmp/anyps5-results/vulkan.log >/dev/null
+      - run:
+          name: Build and test main and PR head on Lavapipe
+          no_output_timeout: 20m
+          command: |
+            head=e21b758b568c8d115cfb59d8c8a8fe75363cc9e9
+            main=0b0c56dec568781378add9bef97f274eada3030d
+            git fetch --no-tags https://github.com/boykopovar/AnyPS5.git "$main"
+            pattern='^agc_driver_(view_past_last_mip|image_levels_past_chain|image_resinfo_dimension|extra_mip_(color_target|recorded|immediate|readback|clearmip|mirror|single_pass)|graphics|key_miss)$|^agc_shader_disk_cache($|_)'
+            run_revision() {
+              label=$1
+              revision=$2
+              git checkout --detach "$revision"
+              test "$(git rev-parse HEAD)" = "$revision"
+              git show -s --format='%H %s' | tee "/tmp/anyps5-results/$label-commit.txt"
+              git submodule sync --recursive
+              timeout 8m git -c url.https://github.com/lemenkov/libyuv.git.insteadOf=https://chromium.googlesource.com/libyuv/libyuv \
+                submodule update --init --recursive --depth 1 --jobs 8
+              execution_tests=$(for name in ExtraMipColorTarget ImageLevelsPastChain ImageResinfoDimension ViewPastLastMip; do
+                if test -f "core/libs/prx/libSceAgcDriver/tests/execution/$name.cpp"; then printf '%s\n' "$name"; fi
+              done | paste -sd ';')
+              cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+                -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                "-DANYPS5_AGC_EXECUTION_TESTS=$execution_tests"
+              ninja -C build -t targets all > /tmp/anyps5-targets
+              mapfile -t targets < <(sed -nE 's/^(agc_driver_(extra_mip_color_target|image_levels_past_chain|image_resinfo_dimension|view_past_last_mip|graphics|key_miss)_tests|agc_shader_disk_cache_tests): phony$/\1/p' /tmp/anyps5-targets)
+              test -n "${targets[0]}"
+              cmake --build build --parallel 4 --target "${targets[@]}"
+              ctest --test-dir build -R "$pattern" -V --no-tests=error --timeout 240 \
+                --output-junit "/tmp/anyps5-results/$label.xml" > "/tmp/anyps5-results/$label.log" 2>&1 || echo "$?" > "/tmp/anyps5-results/$label-ctest-exit"
+              tail -55 "/tmp/anyps5-results/$label.log"
+              grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' "/tmp/anyps5-results/$label.log" >/dev/null
+              if grep -F 'was not found but was requested by env var VK_INSTANCE_LAYERS' "/tmp/anyps5-results/$label.log"; then exit 1; fi
+              rm -rf build
+            }
+            run_revision head "$head"
+            run_revision main "$main"
+            python3 - \<<'PY'
+            from collections import Counter
+            from pathlib import Path
+            import re
+
+            results = Path("/tmp/anyps5-results")
+
+            def diagnostics(label):
+                names = {}
+                found = Counter()
+                for line in (results / f"{label}.log").read_text(errors="replace").splitlines():
+                    start = re.search(r"\bStart\s+(\d+):\s+(\S+)", line)
+                    if start:
+                        names[start[1]] = start[2]
+                    output = re.match(r"\s*(\d+):\s+(.*)", line)
+                    if output:
+                        test = names.get(output[1], f"test #{output[1]}")
+                        for code in re.findall(r"\b(?:VUID|SYNC-HAZARD)-[A-Za-z0-9_-]+", output[2]):
+                            found[test, code] += 1
+                print(f"{label}: {len(names)} executed tests, {found.total()} validation diagnostics")
+                return found
+
+            baseline = diagnostics("main")
+            change = diagnostics("head")
+            new = change - baseline
+            report = "".join(f"{test}: {code} ({count} additional)\n" for (test, code), count in sorted(new.items()))
+            (results / "new-validation.txt").write_text(report)
+            print(report or "No new VUID or synchronization diagnostics.")
+            if new:
+                raise SystemExit(1)
+            PY
+            test ! -e /tmp/anyps5-results/main-ctest-exit
+            test ! -e /tmp/anyps5-results/head-ctest-exit
+      - store_test_results:
+          path: /tmp/anyps5-results
+      - store_artifacts:
+          path: /tmp/anyps5-results
+          destination: linux-agc
+      - save_cache:
+          key: anyps5-agc-linux-28176-v1
+          paths:
+            - /home/circleci/.cache/ccache
+
+workflows:
+  pr-28176-linux:
+    jobs:
+      - linux-agc
