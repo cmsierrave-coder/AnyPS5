@@ -1,6 +1,9 @@
 name: Focused gfx1013 Linux
 
 on:
+  push:
+    branches:
+      - codex/ci-gfx1013-validation
   workflow_dispatch:
 
 permissions:
