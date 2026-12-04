@@ -121,6 +121,11 @@ jobs:
           $icd = Join-Path (Split-Path $bin) 'share\vulkan\icd.d\lvp_icd.x86_64.json'
           if (!(Test-Path -LiteralPath $icd)) { throw 'MSYS2 Lavapipe ICD is missing' }
           if (!(Test-Path -LiteralPath (Join-Path $bin 'VkLayer_khronos_validation.json'))) { throw 'Khronos validation layer is missing' }
+          $layerManifest = Join-Path $bin 'VkLayer_khronos_validation.json'
+          reg.exe add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v $icd /t REG_DWORD /d 0 /f /reg:64
+          if ($LASTEXITCODE -ne 0) { throw 'Could not register the Lavapipe ICD' }
+          reg.exe add 'HKLM\SOFTWARE\Khronos\Vulkan\ExplicitLayers' /v $layerManifest /t REG_DWORD /d 0 /f /reg:64
+          if ($LASTEXITCODE -ne 0) { throw 'Could not register the Khronos validation layer' }
           $env:VK_DRIVER_FILES = $icd
           $env:VK_LAYER_PATH = $bin
           $env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
@@ -139,6 +144,52 @@ jobs:
           if ([version]$layer.layer.api_version -lt [version]'1.4.335') { throw 'Khronos validation layer is older than the Vulkan headers' }
           Write-Output "Khronos validation layer $($layer.layer.api_version)"
           Write-Output "Windows Lavapipe ICD $icd"
+          New-Item -Path build -ItemType Directory -Force | Out-Null
+          $probe = @'
+          import ctypes as c
+
+          class ApplicationInfo(c.Structure):
+              _fields_ = [("s_type", c.c_int), ("next", c.c_void_p),
+                          ("application", c.c_char_p), ("app_version", c.c_uint32),
+                          ("engine", c.c_char_p), ("engine_version", c.c_uint32),
+                          ("api_version", c.c_uint32)]
+
+          class InstanceInfo(c.Structure):
+              _fields_ = [("s_type", c.c_int), ("next", c.c_void_p),
+                          ("flags", c.c_uint32), ("application", c.POINTER(ApplicationInfo)),
+                          ("layer_count", c.c_uint32), ("layers", c.c_void_p),
+                          ("extension_count", c.c_uint32), ("extensions", c.c_void_p)]
+
+          loader = c.WinDLL("vulkan-1.dll", winmode=0)
+          loader.vkCreateInstance.argtypes = [c.POINTER(InstanceInfo), c.c_void_p, c.POINTER(c.c_void_p)]
+          loader.vkCreateInstance.restype = c.c_int32
+          loader.vkEnumeratePhysicalDevices.argtypes = [c.c_void_p, c.POINTER(c.c_uint32), c.c_void_p]
+          loader.vkEnumeratePhysicalDevices.restype = c.c_int32
+          loader.vkDestroyInstance.argtypes = [c.c_void_p, c.c_void_p]
+          loader.vkDestroyInstance.restype = None
+          app = ApplicationInfo(s_type=0, application=b"AnyPS5 Windows Vulkan preflight",
+                                api_version=(1 << 22) | (3 << 12))
+          info = InstanceInfo(s_type=1, application=c.pointer(app))
+          instance = c.c_void_p()
+          status = loader.vkCreateInstance(c.byref(info), None, c.byref(instance))
+          if status:
+              raise SystemExit(f"vkCreateInstance returned {status}")
+          try:
+              devices = c.c_uint32()
+              status = loader.vkEnumeratePhysicalDevices(instance, c.byref(devices), None)
+              if status or not devices.value:
+                  raise SystemExit(f"vkEnumeratePhysicalDevices returned {status} with {devices.value} devices")
+              print(f"Vulkan probe created an instance with {devices.value} devices")
+          finally:
+              loader.vkDestroyInstance(instance, None)
+          '@
+          $probe | python - 2>&1 | Out-File -FilePath build/vulkan-probe.log -Encoding utf8
+          $probeExit = $LASTEXITCODE
+          Get-Content -LiteralPath build/vulkan-probe.log
+          if ($probeExit -ne 0) { throw 'Vulkan instance preflight failed' }
+          if (!(Select-String -LiteralPath build/vulkan-probe.log -SimpleMatch 'Insert instance layer "VK_LAYER_KHRONOS_validation"')) {
+            throw 'Vulkan preflight did not load the Khronos validation layer'
+          }
       - uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: msys2
@@ -153,6 +204,10 @@ jobs:
             throw 'Could not locate the compiler cache.'
           }
           "path=$path" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.ccache-path.outputs.path }}
+          key: ccache-msys2-47269828064-1
       - id: ffmpeg-cache
         uses: actions/cache/restore@v6
         with:
@@ -227,6 +282,7 @@ jobs:
         with:
           name: windows-msys2-tests
           path: |
+            build/vulkan-probe.log
             build/ctest.log
             build/ctest.xml
           if-no-files-found: ignore
