@@ -108,10 +108,17 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-vulkan-loader
+            mingw-w64-ucrt-x86_64-vulkan-validation-layers
       - shell: pwsh
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
-        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:MSYS2_LOCATION\ucrt64\bin"
+        run: |
+          $bin = Join-Path $env:MSYS2_LOCATION 'ucrt64/bin'
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+          $layer = Get-Content -Raw (Join-Path $bin 'VkLayer_khronos_validation.json') | ConvertFrom-Json
+          if ([version]$layer.layer.api_version -lt [version]'1.4.335') { throw 'Validation layer is older than Vulkan-Headers' }
+          "VK_LAYER_PATH=$bin" >> $env:GITHUB_ENV
       - uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: msys2
@@ -132,7 +139,7 @@ jobs:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-msys2-${{ steps.submodules.outputs.ffmpeg }}
       - shell: cmd
-        run: cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+        run: cmake -S . -B build %CONFIGURE% -DANYPS5_ENABLE_SPIRV_TOOLS=ON "-DANYPS5_AGC_EXECUTION_TESTS=LdsSrc2;LdsSrc2x64;SmemStoreAtomic;SmemAtomicPixelHelper"
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
@@ -159,15 +166,33 @@ jobs:
         if: ${{ inputs.full }}
         shell: cmd
         run: cmake --build build --target libs
+      - name: Prepare lavapipe
+        if: ${{ !inputs.full }}
+        run: |
+          curl -sSfL --max-time 300 --retry 3 -o "$RUNNER_TEMP/mesa.7z" https://github.com/pal1000/mesa-dist-win/releases/download/26.2.6/mesa3d-26.2.6-release-msvc.7z
+          echo "b2e00615feaba45942343c265cc8c5f576142ca682c1ac6661922d4b72492877  $RUNNER_TEMP/mesa.7z" | sha256sum -c -
+          7z x "$RUNNER_TEMP/mesa.7z" -o"$RUNNER_TEMP/mesa" 'x64/*' > /dev/null
+          json=$(find "$RUNNER_TEMP/mesa" -iname '*lvp*.json' -print -quit)
+          test -n "$json"
+          echo "VK_DRIVER_FILES=$(cygpath -w "$json")" >> "$GITHUB_ENV"
       - name: Run selected CTest tests
         if: ${{ !inputs.full }}
         shell: pwsh
         working-directory: build
         env:
           CTEST_REGEX: ${{ inputs.ctest_regex }}
+          ANYPS5_REQUIRE_VULKAN: "1"
+          ANYPS5_NO_SHADER_CACHE: "1"
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+          VK_LOADER_DEBUG: layer
         run: |
-          ctest --output-on-failure --timeout 120 --parallel 4 --output-log ctest.log --output-junit ctest.xml --no-tests=error -R $env:CTEST_REGEX
-          exit $LASTEXITCODE
+          ctest -V --timeout 120 --output-log ctest.log --output-junit ctest.xml --no-tests=error -R $env:CTEST_REGEX
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $log = Get-Content -Raw ctest.log
+          if (!$log.Contains('Insert instance layer "VK_LAYER_KHRONOS_validation"')) { throw 'Validation layer was not inserted' }
+          if ($log -match 'was not found but was requested by env var VK_INSTANCE_LAYERS|\*\*\*Skipped|VUID-') {
+            throw 'Vulkan validation reported an error or a focused test skipped'
+          }
       - name: Run the full CTest suite
         if: ${{ inputs.full }}
         shell: cmd

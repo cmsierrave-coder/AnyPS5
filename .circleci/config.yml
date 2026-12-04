@@ -1,0 +1,102 @@
+version: 2.1
+
+jobs:
+  linux-gfx1013:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 3G
+      ANYPS5_REQUIRE_VULKAN: "1"
+      ANYPS5_NO_SHADER_CACHE: "1"
+      VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+      VK_LOADER_DEBUG: layer
+      XDG_RUNTIME_DIR: /tmp/anyps5-runtime
+    steps:
+      - checkout
+      - run:
+          name: Install compiler and lavapipe
+          command: |
+            set -euo pipefail
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales libvulkan1 mesa-vulkan-drivers vulkan-tools
+            mkdir -m 700 -p "$XDG_RUNTIME_DIR" /tmp/anyps5-results /tmp/vulkan-sdk
+            curl --fail --location --retry 3 --silent --show-error https://sdk.lunarg.com/sdk/download/1.4.335.0/linux/vulkansdk-linux-x86_64-1.4.335.0.tar.xz | tar -xJ -C /tmp/vulkan-sdk --strip-components=1
+            sdk=/tmp/vulkan-sdk/x86_64
+            icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+            test -n "$icd"
+            test -f "$sdk/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json"
+            printf 'export VK_DRIVER_FILES=%q\nexport VK_LAYER_PATH=%q\nexport LD_LIBRARY_PATH=%q:$LD_LIBRARY_PATH\n' "$icd" "$sdk/share/vulkan/explicit_layer.d" "$sdk/lib" >> "$BASH_ENV"
+      - restore_cache:
+          keys:
+            - anyps5-gfx1013-linux-v1-
+            - anyps5-agc-linux-28176-v1
+      - run:
+          name: Check Vulkan driver and layer
+          command: |
+            dpkg-query -W mesa-vulkan-drivers
+            vulkaninfo --summary > /tmp/anyps5-results/vulkan.log 2>&1
+            grep -E 'deviceName|driverInfo|Insert instance layer' /tmp/anyps5-results/vulkan.log
+            grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' /tmp/anyps5-results/vulkan.log
+            ! grep -F 'was not found but was requested by env var VK_INSTANCE_LAYERS' /tmp/anyps5-results/vulkan.log
+      - run:
+          name: Build and validate the focused baseline and gfx1013 tests
+          no_output_timeout: 30m
+          command: |
+            set -euo pipefail
+            baseline=5cbfc40b5a6741a2952beec9d792b186563d76e5
+            candidate=7bd1734191ff109a9d864ef85fb262ea36a84737
+            git fetch --no-tags https://github.com/boykopovar/AnyPS5.git "$baseline"
+            git fetch --no-tags origin refs/heads/codex/gfx1013-reference-review
+            common='^(shader_memory_decoder_tolerance|agc_decoder_encoding_coverage|agc_decoder_modifiers|agc_driver_lds_src2)$'
+            added='^agc_driver_(lds_src2x64|smem_store_atomic|smem_atomic_pixel_helper)$'
+            run_revision() {
+              local label=$1 revision=$2 fixtures=LdsSrc2
+              local targets=(shader_memory_decoder_tolerance_tests agc_decoder_encoding_coverage_tests agc_decoder_modifiers_tests agc_driver_lds_src2_tests)
+              if [[ "$label" == candidate ]]; then
+                fixtures='LdsSrc2;LdsSrc2x64;SmemStoreAtomic;SmemAtomicPixelHelper'
+                targets+=(agc_driver_lds_src2x64_tests agc_driver_smem_store_atomic_tests agc_driver_smem_atomic_pixel_helper_tests)
+              fi
+              git checkout --detach "$revision"
+              test "$(git rev-parse HEAD)" = "$revision"
+              git submodule sync --recursive
+              timeout 10m git -c url.https://github.com/lemenkov/libyuv.git.insteadOf=https://chromium.googlesource.com/libyuv/libyuv submodule update --init --recursive --depth 1 --jobs 8
+              cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+                -DANYPS5_ENABLE_SPIRV_TOOLS=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                "-DANYPS5_AGC_EXECUTION_TESTS=$fixtures"
+              cmake --build build --parallel 4 --target "${targets[@]}"
+              ctest --test-dir build -V --no-tests=error -R "$common" \
+                --output-junit "/tmp/anyps5-results/$label.xml" 2>&1 | tee "/tmp/anyps5-results/$label.log"
+              if [[ "$label" == candidate ]]; then
+                ctest --test-dir build -V --no-tests=error -R "$added" \
+                  --output-junit /tmp/anyps5-results/gfx1013.xml 2>&1 | tee /tmp/anyps5-results/gfx1013.log
+              fi
+            }
+            run_revision baseline "$baseline"
+            run_revision candidate "$candidate"
+            for label in baseline candidate gfx1013; do
+              log="/tmp/anyps5-results/$label.log"
+              grep -F 'Insert instance layer "VK_LAYER_KHRONOS_validation"' "$log" >/dev/null
+              if grep -E 'was not found but was requested by env var VK_INSTANCE_LAYERS|\*\*\*Skipped' "$log"; then exit 1; fi
+              grep -oE 'VUID-[[:alnum:]_-]+' "$log" | sort -u > "/tmp/anyps5-results/$label-vuids.txt" || test "$?" = 1
+            done
+            comm -13 /tmp/anyps5-results/baseline-vuids.txt /tmp/anyps5-results/candidate-vuids.txt > /tmp/anyps5-results/new-vuids.txt
+            cat /tmp/anyps5-results/new-vuids.txt /tmp/anyps5-results/gfx1013-vuids.txt
+            test ! -s /tmp/anyps5-results/new-vuids.txt
+            test ! -s /tmp/anyps5-results/gfx1013-vuids.txt
+      - store_test_results:
+          path: /tmp/anyps5-results
+      - store_artifacts:
+          path: /tmp/anyps5-results
+          destination: gfx1013-linux
+      - save_cache:
+          key: anyps5-gfx1013-linux-v1-{{ .Revision }}
+          paths:
+            - /home/circleci/.cache/ccache
+
+workflows:
+  gfx1013-linux:
+    jobs:
+      - linux-gfx1013
