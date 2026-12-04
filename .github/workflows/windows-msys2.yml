@@ -1,4 +1,4 @@
-name: Windows MSYS2
+name: Windows MSYS2 AGC
 
 on:
   workflow_dispatch:
@@ -108,10 +108,42 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-mesa
+            mingw-w64-ucrt-x86_64-vulkan-validation-layers
+            mingw-w64-ucrt-x86_64-vulkan-tools
       - shell: pwsh
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:MSYS2_LOCATION\ucrt64\bin"
+      - name: Verify Windows Lavapipe and Vulkan validation
+        shell: pwsh
+        run: |
+          $bin = Split-Path (Get-Command gcc.exe).Source
+          $icd = Join-Path (Split-Path $bin) 'share\vulkan\icd.d\lvp_icd.x86_64.json'
+          if (!(Test-Path -LiteralPath $icd)) { throw 'MSYS2 Lavapipe ICD is missing' }
+          if (!(Test-Path -LiteralPath (Join-Path $bin 'VkLayer_khronos_validation.json'))) { throw 'Khronos validation layer is missing' }
+          $env:VK_DRIVER_FILES = $icd
+          $env:VK_LAYER_PATH = $bin
+          $env:VK_INSTANCE_LAYERS = 'VK_LAYER_KHRONOS_validation'
+          $env:VK_LOADER_DEBUG = 'layer'
+          $env:ANYPS5_REQUIRE_VULKAN = '1'
+          $env:ANYPS5_NO_SHADER_CACHE = '1'
+          @(
+            "VK_DRIVER_FILES=$icd"
+            "VK_LAYER_PATH=$bin"
+            'VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation'
+            'VK_LOADER_DEBUG=layer'
+            'ANYPS5_REQUIRE_VULKAN=1'
+            'ANYPS5_NO_SHADER_CACHE=1'
+          ) | Add-Content -LiteralPath $env:GITHUB_ENV
+          New-Item -Path build -ItemType Directory -Force | Out-Null
+          vulkaninfo --summary 2>&1 | Out-File -FilePath build/vulkaninfo.log -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { Get-Content build/vulkaninfo.log; throw 'vulkaninfo failed' }
+          Get-Content build/vulkaninfo.log | Select-String 'deviceName|driverInfo|Insert instance layer|Khronos Validation Layer'
+          if (!(Select-String -LiteralPath build/vulkaninfo.log -Pattern 'llvmpipe') -or
+              !(Select-String -LiteralPath build/vulkaninfo.log -SimpleMatch 'Insert instance layer "VK_LAYER_KHRONOS_validation"')) {
+            throw 'Lavapipe and the Khronos validation layer must load'
+          }
       - uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: msys2
@@ -132,7 +164,7 @@ jobs:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-msys2-${{ steps.submodules.outputs.ffmpeg }}
       - shell: cmd
-        run: cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+        run: cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=ExtraMipColorTarget;ImageLevelsPastChain;ImageResinfoDimension;ViewPastLastMip"
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
@@ -166,8 +198,14 @@ jobs:
         env:
           CTEST_REGEX: ${{ inputs.ctest_regex }}
         run: |
-          ctest --output-on-failure --timeout 120 --parallel 4 --output-log ctest.log --output-junit ctest.xml --no-tests=error -R $env:CTEST_REGEX
-          exit $LASTEXITCODE
+          ctest -V --timeout 180 --parallel 1 --output-log ctest.log --output-junit ctest.xml --no-tests=error -R $env:CTEST_REGEX
+          $testExit = $LASTEXITCODE
+          if (!(Select-String -LiteralPath ctest.log -SimpleMatch 'Insert instance layer "VK_LAYER_KHRONOS_validation"')) { throw 'CTest log is missing validation layer insertion' }
+          if (Select-String -LiteralPath ctest.log -SimpleMatch 'was not found but was requested by env var VK_INSTANCE_LAYERS') { throw 'Validation layer was requested but not found' }
+          if (Select-String -LiteralPath ctest.log -Pattern 'VUID-|SYNC-HAZARD-') { throw 'Vulkan validation diagnostics were reported' }
+          if ($testExit -ne 0) { exit $testExit }
+          [xml]$results = Get-Content -LiteralPath ctest.xml -Raw
+          if (@($results.SelectNodes("//testcase[@name='agc_driver_view_past_last_mip' and not(skipped) and not(failure) and not(error)]")).Count -ne 1) { throw 'The sampled extra-mip fixture must pass without a skip' }
       - name: Run the full CTest suite
         if: ${{ inputs.full }}
         shell: cmd
@@ -194,6 +232,7 @@ jobs:
         with:
           name: windows-msys2-tests
           path: |
+            build/vulkaninfo.log
             build/ctest.log
             build/ctest.xml
           if-no-files-found: ignore
