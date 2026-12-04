@@ -1,0 +1,50 @@
+version: 2.1
+jobs:
+  linux-audiodec:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 3G
+    steps:
+      - checkout
+      - run:
+          name: Install Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales libvulkan1
+            mkdir -p /tmp/anyps5-audiodec-results
+      - restore_cache:
+          keys:
+            - anyps5-audiodec-linux-v1
+      - run:
+          name: Build the native AudioDec test target
+          no_output_timeout: 20m
+          command: |
+            git checkout --detach 9f391074bbc29751e19364f68647f7011ad1e720
+            git show -s --format='%H %s'
+            git submodule sync --recursive
+            timeout 8m git -c url.https://github.com/lemenkov/libyuv.git.insteadOf=https://chromium.googlesource.com/libyuv/libyuv \
+              submodule update --init --recursive --depth 1 --jobs 8
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+              -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            cmake --build build --parallel 4 --target guest_audiodec_native_tests
+      - run:
+          name: Run the native AudioDec regression fixture
+          command: |
+            ctest --test-dir build -R '^guest_audiodec_native$' -V --no-tests=error --timeout 150 \
+              --output-junit /tmp/anyps5-audiodec-results/linux.xml 2>&1 | tee /tmp/anyps5-audiodec-results/linux.log
+      - store_test_results:
+          path: /tmp/anyps5-audiodec-results
+      - store_artifacts:
+          path: /tmp/anyps5-audiodec-results
+      - save_cache:
+          key: anyps5-audiodec-linux-v1
+          paths:
+            - /home/circleci/.cache/ccache
+workflows:
+  pr-28599-linux:
+    jobs:
+      - linux-audiodec
