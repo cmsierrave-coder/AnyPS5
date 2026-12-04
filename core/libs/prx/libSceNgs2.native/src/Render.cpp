@@ -501,6 +501,79 @@ void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain) {
     voice.peakHeight = height;
 }
 
+static std::uint32_t MasteringLfeDesignRate(std::uint32_t sampleRate) {
+    if (sampleRate <= 11025 || sampleRate >= 192001) return 11025;
+    if (sampleRate <= 12000) return 12000;
+    if (sampleRate <= 22050) return 22050;
+    if (sampleRate <= 24000) return 24000;
+    if (sampleRate <= 44100) return 44100;
+    if (sampleRate <= 48000) return 48000;
+    if (sampleRate <= 96000) return 88200;
+    if (sampleRate <= 176400) return 176400;
+    return 192000;
+}
+
+static void UpdateMasteringLfeCoefficients(Ngs2MasteringLfe& lfe, std::uint32_t sampleRate) {
+    const double fs = static_cast<double>(MasteringLfeDesignRate(sampleRate));
+    const double fc = lfe.fc <= 80u ? 80.0 : 120.0;
+    const double eps = std::sqrt(std::pow(10.0, 0.01) - 1.0);
+    const double mu = std::asinh(1.0 / eps) / 4.0;
+    const double wd = 2.0 * fs * std::tan(std::numbers::pi * fc / fs);
+    const double c = 2.0 * fs;
+    std::array<double, 2> gain{};
+    std::array<double, 2> a1{};
+    std::array<double, 2> a2{};
+    for (std::size_t k = 0; k < 2; k++) {
+        const double theta = std::numbers::pi * static_cast<double>(2 * k + 1) / 8.0;
+        const double sigma = -std::sinh(mu) * std::sin(theta) * wd;
+        const double omega = std::cosh(mu) * std::cos(theta) * wd;
+        const double pMag2 = sigma * sigma + omega * omega;
+        const double a0 = c * c - 2.0 * sigma * c + pMag2;
+        a1[k] = -(2.0 * pMag2 - 2.0 * c * c) / a0;
+        a2[k] = -(c * c + 2.0 * sigma * c + pMag2) / a0;
+        gain[k] = pMag2 / a0;
+    }
+    const double dcScale = 1.0 / std::sqrt(1.0 + eps * eps);
+    const double b0 = dcScale * gain[0] * gain[1];
+    lfe.sections[0].b0 = static_cast<float>(b0);
+    lfe.sections[0].b1 = static_cast<float>(2.0 * b0);
+    lfe.sections[0].b2 = static_cast<float>(b0);
+    lfe.sections[0].a1 = static_cast<float>(a1[0]);
+    lfe.sections[0].a2 = static_cast<float>(a2[0]);
+    lfe.sections[1].b0 = 1.0f;
+    lfe.sections[1].b1 = 2.0f;
+    lfe.sections[1].b2 = 1.0f;
+    lfe.sections[1].a1 = static_cast<float>(a1[1]);
+    lfe.sections[1].a2 = static_cast<float>(a2[1]);
+    lfe.configuredRate = sampleRate;
+    lfe.dirty = false;
+}
+
+static void ProcessMasteringLfe(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t sampleRate) {
+    auto& lfe = voice.masteringLfe;
+    if (!lfe.enabled) return;
+    if (voice.channels < 4) throw std::runtime_error("NGS2: mastering LFE on voices with fewer than 4 channels is not implemented");
+    if (lfe.dirty || lfe.configuredRate != sampleRate) UpdateMasteringLfeCoefficients(lfe, sampleRate);
+    const std::uint32_t count = grain & ~3u;
+    if (count == 0) return;
+    float* samples = voice.samples.data() + static_cast<std::size_t>(3) * grain;
+    bool nonZero = false;
+    for (auto& section : lfe.sections) {
+        for (std::uint32_t i = 0; i < count; i++) {
+            const float x0 = samples[i];
+            const float y0 = section.b0 * x0 + section.b1 * section.x1 + section.b2 * section.x2 +
+                             section.a1 * section.y1 + section.a2 * section.y2;
+            section.x2 = section.x1;
+            section.x1 = x0;
+            section.y2 = section.y1;
+            section.y1 = y0;
+            samples[i] = y0;
+            if (y0 != 0.0f) nonZero = true;
+        }
+    }
+    if (nonZero) voice.hasSamples = true;
+}
+
 static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices, std::uint32_t grain, std::uint32_t systemRate) {
     if (voice.rendered) return;
     if (voice.rendering) throw std::invalid_argument("NGS2: the voice patches form a cycle");
@@ -524,6 +597,10 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
         } else {
             MixInputs(voice, voices, grain, systemRate);
             if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER) ProcessCompressor(voice, grain, systemRate);
+            if (!PS4_LIBRARY && voice.rack->rackId == SCE_NGS2_RACK_ID_MASTERING) {
+                ProcessMasteringLfe(voice, grain, systemRate);
+                ProcessCompressor(voice, grain, systemRate);
+            }
         }
         if (voice.rack->rackId == SCE_NGS2_RACK_ID_REVERB && voice.reverb) voice.hasSamples = Ngs2ProcessReverb(voice, grain, systemRate);
         Ngs2ProcessLegacyUserFx(voice, grain, systemRate);

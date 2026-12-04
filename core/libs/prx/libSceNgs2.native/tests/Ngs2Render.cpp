@@ -1698,13 +1698,21 @@ static int ControlMasteringEffect(uintptr_t voice, std::uint32_t id, std::uint16
     return sceNgs2VoiceControl(voice, &param.header);
 }
 
-static bool EffectNotImplemented(uintptr_t voice, std::uint32_t id, std::uint32_t enable, std::uint32_t value) {
-    try {
-        ControlMasteringEffect(voice, id, 16, enable, value);
-    } catch (const std::runtime_error& error) {
-        return std::string(error.what()).find("is not implemented") != std::string::npos;
+static std::int32_t APS5_VABI MasteringSignalFx(Ngs2UserFxProcessContext* context) {
+    const auto* signal = reinterpret_cast<const float*>(context->user_data0);
+    const bool impulse = context->user_data1 != 0;
+    auto* sent = reinterpret_cast<bool*>(context->user_data2);
+    for (std::uint32_t c = 0; c < context->num_channels; c++) {
+        for (std::uint32_t i = 0; i < context->num_grain_samples; i++) {
+            if (!impulse) {
+                context->channel_data[c][i] = signal[c];
+            } else {
+                context->channel_data[c][i] = (!*sent && i == 0) ? signal[c] : 0.0f;
+            }
+        }
     }
-    return false;
+    if (impulse && sent != nullptr) *sent = true;
+    return SCE_NGS2_OK;
 }
 
 static std::vector<float> RenderMasteringEffects(bool withParams) {
@@ -1745,13 +1753,187 @@ static void TestMasteringEffectParams() {
         Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_PEAK_METER, 16, mode, 0) == SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE);
     }
     for (const std::uint32_t enable : {1u, 2u, 0xffffffffu}) {
-        Require(EffectNotImplemented(master, SCE_NGS2_MASTERING_VOICE_PARAM_LFE, enable, 40));
-        Require(EffectNotImplemented(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, enable, 0x3f800000));
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LFE, 16, enable, 40) == SCE_NGS2_OK);
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, 16, enable, 0x3f800000) == SCE_NGS2_OK);
     }
     Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, 16, 1, 0x7fc00000) == SCE_NGS2_OK);
     Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, 16, 0, 0x3f800000) == SCE_NGS2_OK);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
     Require(RenderMasteringEffects(true) == RenderMasteringEffects(false));
+}
+
+static void TestMasteringLimiter() {
+    auto runSignal = [](std::array<float, 6> signal, std::uint32_t enable, std::uint32_t thresholdBits, std::uint32_t grains = 1) {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 6);
+        const auto source = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 6, 0});
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
+                Ngs2SubmixerVoiceUserFxParam{{}, MasteringSignalFx, reinterpret_cast<std::uintptr_t>(signal.data()), 0, 0});
+        Patch(source, master);
+        Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, 16, enable, thresholdBits) == SCE_NGS2_OK);
+        std::vector<float> out(Grain * 6 * grains, 0.0f);
+        for (std::uint32_t g = 0; g < grains; g++) {
+            const Ngs2RenderBufferInfo info{out.data() + static_cast<std::size_t>(g) * Grain * 6, Grain * 6 * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 6};
+            Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        }
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+        return out;
+    };
+
+    const auto one = runSignal({2.0f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f}, 1, std::bit_cast<std::uint32_t>(1.0f));
+    Require(std::fabs(one[0] - 1.99791884f) <= 1e-5f);
+    for (std::uint32_t i = 0; i < Grain; i++) {
+        const float expectedGain = one[i * 6] / 2.0f;
+        for (std::uint32_t c = 1; c < 6; c++) {
+            Require(std::fabs(one[i * 6 + c] - 0.3f * expectedGain) <= 1e-6f);
+        }
+    }
+    Require(one == runSignal({2.0f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f}, 2, std::bit_cast<std::uint32_t>(2.0f)));
+    Require(one == runSignal({2.0f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f}, 1, 0x7f800000u));
+
+    const auto zero = runSignal({2.0f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f}, 1, std::bit_cast<std::uint32_t>(0.0f), 4);
+    Require(zero == runSignal({2.0f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f}, 1, std::bit_cast<std::uint32_t>(-6.0f), 4));
+    Require(zero == runSignal({2.0f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f}, 1, 0xff800000u, 4));
+    Require(zero[(Grain * 4 - 1) * 6] < 0.3f);
+
+    const auto below = runSignal({0.4f, 0.4f, 0.4f, 0.4f, 0.4f, 0.4f}, 1, std::bit_cast<std::uint32_t>(0.5f));
+    for (float sample : below) Require(sample == 0.4f);
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 6);
+        std::array<float, 6> signal{2.0f, 0.3f, 0.3f, 0.3f, 0.3f, 0.3f};
+        const auto source = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 6, 0});
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
+                Ngs2SubmixerVoiceUserFxParam{{}, MasteringSignalFx, reinterpret_cast<std::uintptr_t>(signal.data()), 0, 0});
+        Patch(source, master);
+        Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, 16, 1, std::bit_cast<std::uint32_t>(1.0f)) == SCE_NGS2_OK);
+        std::vector<float> out(Grain * 6, 0.0f);
+        const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 6};
+        for (int g = 0; g < 8; g++) Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        const float compressedGain = out[(Grain - 1) * 6] / 2.0f;
+        Require(compressedGain < 0.55f);
+
+        signal.fill(0.25f);
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        const float recoveredGain = out[(Grain - 1) * 6] / 0.25f;
+        Require(recoveredGain > compressedGain);
+        Require(recoveredGain < 0.75f);
+
+        signal[0] = 2.0f;
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, 16, 1, 0x7fc00000u) == SCE_NGS2_OK);
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 6] == 2.0f);
+
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER, 16, 1, std::bit_cast<std::uint32_t>(0.5f)) == SCE_NGS2_OK);
+        Control(master, SCE_NGS2_MASTERING_VOICE_PARAM_SETUP, Ngs2MasteringVoiceSetupParam{{}, 6, 0});
+        Event(master, SCE_NGS2_VOICE_EVENT_PLAY);
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        for (std::uint32_t i = 0; i < Grain; i++) Require(out[i * 6] == 2.0f);
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+}
+
+static void TestMasteringLfe() {
+    auto runImpulse = [](std::uint32_t enable, std::uint32_t fc, std::uint32_t grains = 16) {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 6);
+        std::array<float, 6> signal{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        bool sent = false;
+        const auto source = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 6, 0});
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
+                Ngs2SubmixerVoiceUserFxParam{{}, MasteringSignalFx, reinterpret_cast<std::uintptr_t>(signal.data()), 1, reinterpret_cast<std::uintptr_t>(&sent)});
+        Patch(source, master);
+        Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LFE, 16, enable, fc) == SCE_NGS2_OK);
+        std::vector<float> out(Grain * 6 * grains, 0.0f);
+        for (std::uint32_t g = 0; g < grains; g++) {
+            const Ngs2RenderBufferInfo info{out.data() + static_cast<std::size_t>(g) * Grain * 6, Grain * 6 * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 6};
+            Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        }
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+        return out;
+    };
+
+    const auto lfe80 = runImpulse(1, 80);
+    Require(lfe80 == runImpulse(2, 40));
+    Require(lfe80 == runImpulse(0xffffffffu, 0));
+    Require(lfe80[0] == 1.0f);
+    for (std::uint32_t i = 1; i < Grain * 16; i++) Require(lfe80[i * 6] == 0.0f);
+    float peak80 = 0.0f;
+    std::uint32_t peakFrame80 = 0;
+    double sum80 = 0.0;
+    for (std::uint32_t i = 0; i < Grain * 16; i++) {
+        const float v = lfe80[i * 6 + 3];
+        sum80 += v;
+        if (v > peak80) {
+            peak80 = v;
+            peakFrame80 = i;
+        }
+    }
+    Require(peakFrame80 >= 274 && peakFrame80 <= 278);
+    Require(std::fabs(peak80 - 0.00452897f) <= 5e-5f);
+    Require(std::fabs(sum80 - 0.988553) <= 0.002);
+
+    const auto lfe120 = runImpulse(1, 120);
+    Require(lfe120 == runImpulse(1, 81));
+    Require(lfe120 == runImpulse(1, 1000));
+    float peak120 = 0.0f;
+    std::uint32_t peakFrame120 = 0;
+    double sum120 = 0.0;
+    for (std::uint32_t i = 0; i < Grain * 16; i++) {
+        const float v = lfe120[i * 6 + 3];
+        sum120 += v;
+        if (v > peak120) {
+            peak120 = v;
+            peakFrame120 = i;
+        }
+    }
+    Require(peakFrame120 >= 182 && peakFrame120 <= 186);
+    Require(std::fabs(peak120 - 0.00680154f) <= 5e-5f);
+    Require(std::fabs(sum120 - 0.988553) <= 0.002);
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 6);
+        std::array<float, 6> signal{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        bool sent = false;
+        const auto source = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 6, 0});
+        Control(source, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
+                Ngs2SubmixerVoiceUserFxParam{{}, MasteringSignalFx, reinterpret_cast<std::uintptr_t>(signal.data()), 1, reinterpret_cast<std::uintptr_t>(&sent)});
+        Patch(source, master);
+        Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LFE, 16, 1, 80) == SCE_NGS2_OK);
+        Control(master, SCE_NGS2_MASTERING_VOICE_PARAM_SETUP, Ngs2MasteringVoiceSetupParam{{}, 6, 0});
+        Event(master, SCE_NGS2_VOICE_EVENT_PLAY);
+        std::vector<float> out(Grain * 6, 0.0f);
+        const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 6};
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(out[3] == 1.0f);
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 2);
+        Require(ControlMasteringEffect(master, SCE_NGS2_MASTERING_VOICE_PARAM_LFE, 16, 1, 80) == SCE_NGS2_OK);
+        std::vector<float> out(Grain * 2, 0.0f);
+        const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2};
+        bool threw = false;
+        try {
+            sceNgs2SystemRender(system, &info, 1);
+        } catch (const std::runtime_error& error) {
+            threw = std::string(error.what()).find("is not implemented") != std::string::npos;
+        }
+        Require(threw);
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
 }
 
 static void TestMasteringGainClampedLikePs5() {
@@ -3692,7 +3874,11 @@ int main() {
     TestMutedPatchCycleRenders();
 
     TestMasteringGain();
-    if (!Ps4Library) TestMasteringEffectParams();
+    if (!Ps4Library) {
+        TestMasteringEffectParams();
+        TestMasteringLimiter();
+        TestMasteringLfe();
+    }
     TestMatrixLevelClamp();
 
     if (!Ps4Library) TestPortVolumeClampedLikePs5();

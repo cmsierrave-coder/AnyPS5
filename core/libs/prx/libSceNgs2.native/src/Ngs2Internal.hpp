@@ -150,6 +150,26 @@ struct Ngs2SubmixerCompressor {
     std::array<float, NGS2_MAX_CHANNELS> gain{};
 };
 
+struct Ngs2MasteringLfeSection {
+    float b0 = 0.0f;
+    float b1 = 0.0f;
+    float b2 = 0.0f;
+    float a1 = 0.0f;
+    float a2 = 0.0f;
+    float x1 = 0.0f;
+    float x2 = 0.0f;
+    float y1 = 0.0f;
+    float y2 = 0.0f;
+};
+
+struct Ngs2MasteringLfe {
+    bool enabled = false;
+    bool dirty = true;
+    std::uint32_t fc = 120;
+    std::uint32_t configuredRate = 0;
+    std::array<Ngs2MasteringLfeSection, 2> sections{};
+};
+
 struct Ngs2QueuedCallback {
     Ngs2VoiceCallbackInfo info;
     std::uint64_t sequence;
@@ -236,6 +256,7 @@ struct Ngs2Voice {
     std::vector<Ngs2VoiceCustomGain> customGain;
     std::vector<Ngs2VoiceCustomChannelMixer> customChannelMixer;
     Ngs2SubmixerCompressor compressor;
+    Ngs2MasteringLfe masteringLfe;
     std::vector<Ngs2PitchShift> customPitchShift;
     Ngs2VoiceTransition outputTransition = Ngs2VoiceTransition::None;
     Ngs2UserFxProcessHandler userFxHandler = nullptr;

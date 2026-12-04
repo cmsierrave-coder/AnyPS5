@@ -243,6 +243,10 @@ void Ngs2Voice::ResetSetup() {
     std::fill(ports.begin(), ports.end(), Ngs2Port{});
     for (auto& matrix : matrices) matrix.clear();
     filters.clear();
+    if (IsMastering()) {
+        compressor = {};
+        masteringLfe = {};
+    }
     compressor.gain.fill(1.0f);
     fbwLevel = 1.0f;
     lfeLevel = 1.0f;
@@ -614,13 +618,45 @@ static bool IsMasteringEffect(const Ngs2Voice& voice, std::uint32_t id) {
 static void CheckMasteringEffect(const Ngs2VoiceParamHeader& param) {
     if (param.size < sizeof(Ngs2MasteringVoiceEffectParam)) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_SIZE};
     const auto& effect = reinterpret_cast<const Ngs2MasteringVoiceEffectParam&>(param);
-    if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_PEAK_METER) {
-        if (effect.enable_flag > 2) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE};
+    if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_PEAK_METER && effect.enable_flag > 2) {
+        throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE};
+    }
+}
+
+static void ApplyMasteringEffect(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    CheckMasteringEffect(param);
+    const auto& effect = reinterpret_cast<const Ngs2MasteringVoiceEffectParam&>(param);
+    if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER) {
+        const float rawThreshold = std::bit_cast<float>(effect.value);
+        Ngs2SubmixerVoiceCompressorParam limiter{};
+        if (effect.enable_flag == 0 || std::isnan(rawThreshold)) {
+            limiter.flags = 1u;
+            limiter.threshold = 1.0f;
+            limiter.attack_time = 0.01f;
+            limiter.release_time = 0.1f;
+            limiter.level = 1.0f;
+            SetSubmixerCompressor(voice, limiter);
+            voice.compressor.gain.fill(1.0f);
+            return;
+        }
+        limiter.flags = 0u;
+        limiter.threshold = std::clamp(rawThreshold, 0.0f, 1.0f);
+        limiter.ratio = 0.0f;
+        limiter.knee = 0.0f;
+        limiter.attack_time = 0.01f;
+        limiter.release_time = 0.1f;
+        limiter.level = 1.0f;
+        SetSubmixerCompressor(voice, limiter);
         return;
     }
-    if (effect.enable_flag == 0) return;
-    if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_LIMITER && std::isnan(std::bit_cast<float>(effect.value))) return;
-    throw std::runtime_error("NGS2: enabled voice param " + Ngs2Hex(param.id) + " is not implemented");
+    if (param.id == SCE_NGS2_MASTERING_VOICE_PARAM_LFE) {
+        voice.masteringLfe.enabled = effect.enable_flag != 0;
+        const std::uint32_t fc = effect.value <= 80u ? 80u : 120u;
+        if (voice.masteringLfe.fc != fc) {
+            voice.masteringLfe.fc = fc;
+            voice.masteringLfe.dirty = true;
+        }
+    }
 }
 
 static Ngs2SamplerVoiceFilterParam SamplerFilterParam(const Ngs2VoiceParamHeader& param) {
@@ -1184,7 +1220,7 @@ static void ApplyParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
                 return;
             }
             if (IsMasteringEffect(voice, param.id)) {
-                CheckMasteringEffect(param);
+                ApplyMasteringEffect(voice, param);
                 return;
             }
             break;
