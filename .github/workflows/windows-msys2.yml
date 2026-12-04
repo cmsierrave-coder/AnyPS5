@@ -183,7 +183,15 @@ jobs:
         run: |
           $loader = Join-Path $env:MSYS2_LOCATION 'ucrt64/bin/vulkan-1.dll'
           Copy-Item -LiteralPath $loader -Destination 'build/tests/vulkan-1.dll'
-          Get-Item -LiteralPath $env:VK_DRIVER_FILES
+          $manifests = @{
+            'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' = $env:VK_DRIVER_FILES
+            'HKLM:\SOFTWARE\Khronos\Vulkan\ExplicitLayers' = (Join-Path $env:VK_LAYER_PATH 'VkLayer_khronos_validation.json')
+          }
+          foreach ($entry in $manifests.GetEnumerator()) {
+            Get-Item -LiteralPath $entry.Value
+            New-Item -Path $entry.Key -Force | Out-Null
+            New-ItemProperty -LiteralPath $entry.Key -Name $entry.Value -PropertyType DWord -Value 0 -Force | Out-Null
+          }
       - name: Run selected CTest tests
         if: ${{ !inputs.full }}
         shell: pwsh
@@ -205,6 +213,17 @@ jobs:
           $unexpectedSkips = Select-String -Path ctest.log -SimpleMatch '***Skipped' |
             Where-Object Line -NotMatch 'agc_driver_smem_atomic_pixel_helper'
           if ($unexpectedSkips) { throw 'An unexpected focused test skipped' }
+      - name: Unregister runner Vulkan manifests
+        if: ${{ always() && !inputs.full }}
+        shell: pwsh
+        run: |
+          if ($env:VK_DRIVER_FILES) {
+            Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers' -Name $env:VK_DRIVER_FILES -ErrorAction SilentlyContinue
+          }
+          if ($env:VK_LAYER_PATH) {
+            $layer = Join-Path $env:VK_LAYER_PATH 'VkLayer_khronos_validation.json'
+            Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Khronos\Vulkan\ExplicitLayers' -Name $layer -ErrorAction SilentlyContinue
+          }
       - name: Run the full CTest suite
         if: ${{ inputs.full }}
         shell: cmd
