@@ -175,6 +175,15 @@ jobs:
           json=$(find "$RUNNER_TEMP/mesa" -iname '*lvp*.json' -print -quit)
           test -n "$json"
           echo "VK_DRIVER_FILES=$(cygpath -w "$json")" >> "$GITHUB_ENV"
+      - name: Use the MSYS2 Vulkan loader for execution fixtures
+        if: ${{ !inputs.full }}
+        shell: pwsh
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $loader = Join-Path $env:MSYS2_LOCATION 'ucrt64/bin/vulkan-1.dll'
+          Copy-Item -LiteralPath $loader -Destination 'build/tests/vulkan-1.dll'
+          Get-Item -LiteralPath $env:VK_DRIVER_FILES
       - name: Run selected CTest tests
         if: ${{ !inputs.full }}
         shell: pwsh
@@ -184,7 +193,7 @@ jobs:
           ANYPS5_REQUIRE_VULKAN: "1"
           ANYPS5_NO_SHADER_CACHE: "1"
           VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
-          VK_LOADER_DEBUG: layer
+          VK_LOADER_DEBUG: layer,driver,error
         run: |
           ctest -V --timeout 120 --output-log ctest.log --output-junit ctest.xml --no-tests=error -R $env:CTEST_REGEX
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -232,9 +241,9 @@ jobs:
           path: |
             build/tests/agc_driver_lds_src2*_tests.exe
             build/tests/agc_driver_smem_*_tests.exe
-            build/core/libs/prx/**/libc.prx
-            build/core/libs/prx/**/libkernel.prx
-            build/core/libs/prx/**/libSceAgcDriver.prx
+            build/core/libs/libs/unpatched/libc.prx
+            build/core/libs/libs/unpatched/libkernel.prx
+            build/core/libs/libs/unpatched/libSceAgcDriver.prx
             ${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin/libgcc_s_seh-1.dll
             ${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin/libstdc++-6.dll
             ${{ steps.msys2.outputs.msys2-location }}/ucrt64/bin/libwinpthread-1.dll
