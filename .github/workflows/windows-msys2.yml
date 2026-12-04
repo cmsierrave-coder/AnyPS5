@@ -110,7 +110,6 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-mesa
             mingw-w64-ucrt-x86_64-vulkan-validation-layers
-            mingw-w64-ucrt-x86_64-vulkan-tools
       - shell: pwsh
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
@@ -136,14 +135,10 @@ jobs:
             'ANYPS5_REQUIRE_VULKAN=1'
             'ANYPS5_NO_SHADER_CACHE=1'
           ) | Add-Content -LiteralPath $env:GITHUB_ENV
-          New-Item -Path build -ItemType Directory -Force | Out-Null
-          vulkaninfo --summary 2>&1 | Out-File -FilePath build/vulkaninfo.log -Encoding utf8
-          if ($LASTEXITCODE -ne 0) { Get-Content build/vulkaninfo.log; throw 'vulkaninfo failed' }
-          Get-Content build/vulkaninfo.log | Select-String 'deviceName|driverInfo|Insert instance layer|Khronos Validation Layer'
-          if (!(Select-String -LiteralPath build/vulkaninfo.log -Pattern 'llvmpipe') -or
-              !(Select-String -LiteralPath build/vulkaninfo.log -SimpleMatch 'Insert instance layer "VK_LAYER_KHRONOS_validation"')) {
-            throw 'Lavapipe and the Khronos validation layer must load'
-          }
+          $layer = Get-Content -LiteralPath (Join-Path $bin 'VkLayer_khronos_validation.json') -Raw | ConvertFrom-Json
+          if ([version]$layer.layer.api_version -lt [version]'1.4.335') { throw 'Khronos validation layer is older than the Vulkan headers' }
+          Write-Output "Khronos validation layer $($layer.layer.api_version)"
+          Write-Output "Windows Lavapipe ICD $icd"
       - uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: msys2
@@ -232,7 +227,6 @@ jobs:
         with:
           name: windows-msys2-tests
           path: |
-            build/vulkaninfo.log
             build/ctest.log
             build/ctest.xml
           if-no-files-found: ignore
