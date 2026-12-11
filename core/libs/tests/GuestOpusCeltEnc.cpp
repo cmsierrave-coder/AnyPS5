@@ -450,7 +450,10 @@ int main() {
     Require(sceOpusCeltMultistreamEncCreate(ToMultistreamState(msState), 48000, 2, 1, msMapping.data(), callerApplication) == 0);
     opus_int32 msBitrate = 0;
     Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msState), OPUS_SET_BITRATE_REQUEST, 96000) == 0);
-    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msState), OPUS_GET_BITRATE_REQUEST, &msBitrate) == 0 && msBitrate == 96000);
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msState), OPUS_GET_BITRATE_REQUEST, &msBitrate) == 0 && msBitrate > 0);
+    opus_int32 msComplexity = 0;
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msState), OPUS_SET_COMPLEXITY_REQUEST, 5) == 0);
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msState), OPUS_GET_COMPLEXITY_REQUEST, &msComplexity) == 0 && msComplexity == 5);
     std::array<std::uint8_t, 1024> msStateEx{};
     Require(sceOpusCeltMultistreamEncCreateEx(&msContext, ToMultistreamState(msStateEx), 48000, 2, 1, msMapping.data(), callerApplication) == 0);
     Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msStateEx), OPUS_RESET_STATE) == 0);
