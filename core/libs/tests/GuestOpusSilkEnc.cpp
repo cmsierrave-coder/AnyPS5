@@ -384,6 +384,27 @@ int main() {
     Require(sceOpusSilkEncCreate(ToState(liveState), 48000, 2, callerApplication) == 0);
     ++instanceId;
     Require(sceOpusSilkEncDestroy(ToState(liveState)) == 0);
+
+    std::array<std::uint8_t, 1024> priorityState{};
+    Require(sceOpusSilkEncCreate(ToState(priorityState), 48000, 1, callerApplication) == 0);
+    opus_int32 bitrateVal = 0;
+    Require(sceOpusSilkEncCtl(ToState(priorityState), OPUS_SET_BITRATE_REQUEST, 32000) == 0);
+    Require(sceOpusSilkEncCtl(ToState(priorityState), OPUS_GET_BITRATE_REQUEST, &bitrateVal) == 0 && bitrateVal == 32000);
+    opus_int32 complexityVal = 0;
+    Require(sceOpusSilkEncCtl(ToState(priorityState), OPUS_SET_COMPLEXITY_REQUEST, 4) == 0);
+    Require(sceOpusSilkEncCtl(ToState(priorityState), OPUS_GET_COMPLEXITY_REQUEST, &complexityVal) == 0 && complexityVal == 4);
+    Require(sceOpusSilkEncCtl(ToState(priorityState), OPUS_RESET_STATE) == 0);
+    Require(sceOpusSilkEncEncodeWithPriority(ToState(priorityState), samples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u) > 2);
+    Require(sceOpusSilkEncEncodeFloatWithPriority(ToState(priorityState), floatSamples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u) > 2);
+    std::uint32_t batchId = 0;
+    Require(sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(priorityState), samples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u, 0xFFFFFFFFu, &batchId) > 2);
+    Require(sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(priorityState), floatSamples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u, 0xFFFFFFFFu, &batchId) > 2);
+    RequireThrows([&] { sceOpusSilkEncEncodeWithPriorityAndTimeout(ToState(priorityState), samples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u, 1000u, &batchId); });
+    RequireThrows([&] { sceOpusSilkEncEncodeFloatWithPriorityAndTimeout(ToState(priorityState), floatSamples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u, 1000u, &batchId); });
+    opus_uint32 finalRange = 0;
+    Require(sceOpusSilkEncCtl(ToState(priorityState), OPUS_GET_FINAL_RANGE_REQUEST, &finalRange) == 0);
+    Require(sceOpusSilkEncDestroy(ToState(priorityState)) == 0);
+
     RequireEarlyAnswers(callerApplication);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);

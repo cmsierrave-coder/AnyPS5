@@ -3,6 +3,7 @@
 
 #include "prx/libc/include/General.hpp"
 #include <cerrno>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -140,7 +141,109 @@ public:
         return 0;
     }
 
+    bool HasContext(std::uint32_t contextId) {
+        std::lock_guard lock(mutex);
+        return contexts.contains(contextId);
+    }
+
+    int Ctl(void* state, int request, std::va_list args, std::uint32_t requestErrorOffset, bool& handled) {
+        handled = true;
+        std::lock_guard lock(mutex);
+        const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
+        if (found == encoders.end()) fail("state does not reference a live encoder");
+        OpusEncoder* codec = found->second->codec.get();
+        return ApplyCtl(codec, request, args, requestErrorOffset, handled);
+    }
+
+    template <typename Codec, typename CtlFn>
+    int ApplyGenericCtl(Codec* codec, CtlFn ctlFn, int request, std::va_list args, std::uint32_t requestErrorOffset, bool& handled) const {
+        handled = true;
+        switch (request) {
+        case OPUS_SET_APPLICATION_REQUEST:
+        case OPUS_SET_BITRATE_REQUEST:
+        case OPUS_SET_MAX_BANDWIDTH_REQUEST:
+        case OPUS_SET_VBR_REQUEST:
+        case OPUS_SET_BANDWIDTH_REQUEST:
+        case OPUS_SET_COMPLEXITY_REQUEST:
+        case OPUS_SET_INBAND_FEC_REQUEST:
+        case OPUS_SET_PACKET_LOSS_PERC_REQUEST:
+        case OPUS_SET_DTX_REQUEST:
+        case OPUS_SET_VBR_CONSTRAINT_REQUEST:
+        case OPUS_SET_FORCE_CHANNELS_REQUEST:
+        case OPUS_SET_SIGNAL_REQUEST:
+        case OPUS_SET_LSB_DEPTH_REQUEST:
+        case OPUS_SET_EXPERT_FRAME_DURATION_REQUEST:
+        case OPUS_SET_PREDICTION_DISABLED_REQUEST:
+        case OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST: {
+            const opus_int32 value = va_arg(args, opus_int32);
+            const int status = ctlFn(codec, request, value);
+            if (status == OPUS_OK) return 0;
+            if (status == OPUS_BAD_ARG || status == OPUS_UNIMPLEMENTED) return error(requestErrorOffset);
+            fail("libopus rejected CTL request");
+        }
+        case OPUS_GET_APPLICATION_REQUEST:
+        case OPUS_GET_BITRATE_REQUEST:
+        case OPUS_GET_MAX_BANDWIDTH_REQUEST:
+        case OPUS_GET_VBR_REQUEST:
+        case OPUS_GET_BANDWIDTH_REQUEST:
+        case OPUS_GET_COMPLEXITY_REQUEST:
+        case OPUS_GET_INBAND_FEC_REQUEST:
+        case OPUS_GET_PACKET_LOSS_PERC_REQUEST:
+        case OPUS_GET_DTX_REQUEST:
+        case OPUS_GET_VBR_CONSTRAINT_REQUEST:
+        case OPUS_GET_FORCE_CHANNELS_REQUEST:
+        case OPUS_GET_SIGNAL_REQUEST:
+        case OPUS_GET_LOOKAHEAD_REQUEST:
+        case OPUS_GET_SAMPLE_RATE_REQUEST:
+        case OPUS_GET_LSB_DEPTH_REQUEST:
+        case OPUS_GET_EXPERT_FRAME_DURATION_REQUEST:
+        case OPUS_GET_PREDICTION_DISABLED_REQUEST:
+        case OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST: {
+            auto* out = va_arg(args, opus_int32*);
+            if (out == nullptr) return error(codes.nullErrorOffset);
+            opus_int32 value = 0;
+            const int status = ctlFn(codec, request, &value);
+            if (status == OPUS_BAD_ARG || status == OPUS_UNIMPLEMENTED) return error(requestErrorOffset);
+            if (status != OPUS_OK) fail("libopus rejected CTL request");
+            const int savedErrno = errno;
+            const bool copied = GuestCopyOut_nid_no_patch(out, &value, sizeof(value));
+            errno = savedErrno;
+            if (!copied) return error(codes.nullErrorOffset);
+            return 0;
+        }
+        case OPUS_GET_FINAL_RANGE_REQUEST: {
+            auto* out = va_arg(args, opus_uint32*);
+            if (out == nullptr) return error(codes.nullErrorOffset);
+            opus_uint32 value = 0;
+            const int status = ctlFn(codec, request, &value);
+            if (status != OPUS_OK) fail("libopus rejected CTL request");
+            const int savedErrno = errno;
+            const bool copied = GuestCopyOut_nid_no_patch(out, &value, sizeof(value));
+            errno = savedErrno;
+            if (!copied) return error(codes.nullErrorOffset);
+            return 0;
+        }
+        case OPUS_RESET_STATE: {
+            const int status = ctlFn(codec, request);
+            if (status != OPUS_OK) fail("libopus rejected CTL reset");
+            return 0;
+        }
+        default:
+            handled = false;
+            return 0;
+        }
+    }
+
 private:
+    int ApplyCtl(OpusEncoder* codec, int request, std::va_list args, std::uint32_t requestErrorOffset, bool& handled) const {
+        return ApplyGenericCtl(
+            codec,
+            [](OpusEncoder* enc, int req, auto... params) { return opus_encoder_ctl(enc, req, params...); },
+            request,
+            args,
+            requestErrorOffset,
+            handled);
+    }
     struct Encoder {
         std::uint32_t context;
         int channels;

@@ -26,10 +26,12 @@ constexpr int ErrorInvalidAuInfoPointer = static_cast<int>(0x807F000Bu);
 constexpr int ErrorInvalidPcmItemPointer = static_cast<int>(0x807F000Cu);
 constexpr int ErrorInvalidAuPointer = static_cast<int>(0x807F000Du);
 constexpr int ErrorInvalidPcmPointer = static_cast<int>(0x807F000Eu);
+constexpr int ErrorInvalidHandle = static_cast<int>(0x807F000Fu);
 constexpr int ErrorInvalidAuSize = static_cast<int>(0x807F0011u);
 constexpr int ErrorInvalidPcmSize = static_cast<int>(0x807F0012u);
 constexpr int ErrorInvalidPriority = static_cast<int>(0x807FF000u);
 constexpr int ErrorAlreadyRegistered = static_cast<int>(0x80930009u);
+constexpr int ErrorNotRegistered = static_cast<int>(0x8093000Au);
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -79,23 +81,13 @@ int main(int argc, char** argv) {
     Require(sceAudiodecGetContext(nullptr) == ErrorArgument, "GetContext null out");
     unsigned char outContext[32];
     std::memset(outContext, 0xAA, sizeof(outContext));
-    bool getContextCaught = false;
-    try {
-        sceAudiodecGetContext(outContext);
-    } catch (const std::runtime_error&) {
-        getContextCaught = true;
-    }
-    Require(getContextCaught, "GetContext reaches service");
+    Require(sceAudiodecGetContext(outContext) == 0, "GetContext valid out");
+    std::uint32_t moduleAjmi = 0;
+    std::uint32_t moduleAjm = 0;
+    Require(sceAudiodecGetAjmContext(outContext, &moduleAjmi, &moduleAjm) == 0 && moduleAjmi != 0 && moduleAjm != 0, "GetContext ajm ids");
 
     Require(sceAudiodecInitialize(nullptr) == ErrorArgument, "Initialize null context");
-
-    bool termNullCaught = false;
-    try {
-        sceAudiodecTerminate(nullptr);
-    } catch (const std::runtime_error&) {
-        termNullCaught = true;
-    }
-    Require(termNullCaught, "Terminate null context reaches service");
+    Require(sceAudiodecTerminate(nullptr) == ErrorArgument, "Terminate null context");
 
     Require(sceAudiodecRegisterCodec(nullptr, 1) == ErrorArgument, "RegisterCodec null context");
     for (std::uint32_t invalidType : {0u, 5u, 7u, 8u, 9u, 13u, 100u}) {
@@ -233,13 +225,7 @@ int main(int argc, char** argv) {
             Require(call(&c, -1) == ErrorInvalidPriority, "Decode priority -1");
         }
 
-        bool caught = false;
-        try {
-            call(&c);
-        } catch (const std::runtime_error&) {
-            caught = true;
-        }
-        Require(caught, "Decode reached unimplemented Ajm service");
+        Require(call(&c) == ErrorInvalidHandle, "Decode invalid handle");
     };
 
     testDecodeChecks(sceAudiodecDecode2, std::false_type{}, std::false_type{});
@@ -250,56 +236,63 @@ int main(int argc, char** argv) {
     testDecodeChecks(sceAudiodecDecodeWithPriority, std::false_type{}, std::true_type{});
     testDecodeChecks(sceAudiodecDecodeWithPriorityEx, std::true_type{}, std::true_type{});
 
-    bool initCaught = false;
-    try {
-        sceAudiodecInitialize(context);
-    } catch (const std::runtime_error&) {
-        initCaught = true;
-    }
-    Require(initCaught, "Initialize reaches service");
+    alignas(8) unsigned char liveContext[64]{};
+    Require(sceAudiodecInitialize(liveContext) == 0, "Initialize live context");
+    std::uint32_t liveAjmi = 0;
+    std::uint32_t liveAjm = 0;
+    Require(sceAudiodecGetAjmContext(liveContext, &liveAjmi, &liveAjm) == 0 && liveAjmi != 0 && liveAjm != 0, "Initialize ajm ids");
 
-    bool termCaught = false;
-    try {
-        sceAudiodecTerminate(context);
-    } catch (const std::runtime_error&) {
-        termCaught = true;
-    }
-    Require(termCaught, "Terminate reaches service");
+    Require(sceAudiodecRegisterCodec(liveContext, 1) == 0, "RegisterCodec AT9");
+    Require(sceAudiodecRegisterCodec(liveContext, 1) == ErrorAlreadyRegistered, "RegisterCodec AT9 duplicate");
+    Require(sceAudiodecRegisterCodec(liveContext, 2) == 0, "RegisterCodec MP3");
+    Require(sceAudiodecRegisterCodec(liveContext, 3) == 0, "RegisterCodec M4AAC");
 
-    bool clearCaught = false;
+    bool unsupportedRegCaught = false;
     try {
-        sceAudiodecClearContextEx(context, 1);
+        sceAudiodecRegisterCodec(liveContext, 4);
     } catch (const std::runtime_error&) {
-        clearCaught = true;
+        unsupportedRegCaught = true;
     }
-    Require(clearCaught, "ClearContextEx reaches service");
+    Require(unsupportedRegCaught, "RegisterCodec unsupported codec throws");
 
-    bool deleteCaught = false;
-    try {
-        sceAudiodecDeleteDecoderEx(context, 1);
-    } catch (const std::runtime_error&) {
-        deleteCaught = true;
-    }
-    Require(deleteCaught, "DeleteDecoderEx reaches service");
+    AudiodecParamMp3 mp3Param{};
+    mp3Param.ui_size = sizeof(mp3Param);
+    mp3Param.i_bw_pcm = 16;
+    AudiodecMp3Info mp3Info{};
+    mp3Info.ui_size = sizeof(mp3Info);
+    AudiodecCtrl mp3Ctrl{};
+    mp3Ctrl.pParam = &mp3Param;
+    mp3Ctrl.pBsiInfo = &mp3Info;
+    const int mp3Handle = sceAudiodecCreateDecoderEx(liveContext, &mp3Ctrl, 2);
+    Require(mp3Handle > 0, "CreateDecoderEx MP3");
+    Require(sceAudiodecClearContextEx(liveContext, static_cast<std::uint32_t>(mp3Handle)) == 0, "ClearContextEx MP3");
+    Require(sceAudiodecDeleteDecoderEx(liveContext, static_cast<std::uint32_t>(mp3Handle)) == 0, "DeleteDecoderEx MP3");
+    Require(sceAudiodecDeleteDecoderEx(liveContext, static_cast<std::uint32_t>(mp3Handle)) == ErrorInvalidHandle, "DeleteDecoderEx MP3 twice");
+    Require(sceAudiodecClearContextEx(liveContext, static_cast<std::uint32_t>(mp3Handle)) == ErrorInvalidHandle, "ClearContextEx deleted MP3");
 
-    paramBuffer[0] = 0xC;
-    bsiInfoBuffer[0] = 0x24;
-    bool createCaught = false;
-    try {
-        sceAudiodecCreateDecoderEx(context, &ctrl, 1);
-    } catch (const std::runtime_error&) {
-        createCaught = true;
-    }
-    Require(createCaught, "CreateDecoderEx reaches service");
+    AudiodecParamM4aac aacParam{};
+    aacParam.ui_size = sizeof(aacParam);
+    aacParam.i_bw_pcm = 16;
+    aacParam.ui_config_number = 1;
+    aacParam.ui_sampling_freq_index = 3;
+    aacParam.ui_max_channels = 2;
+    aacParam.ui_enable_heaac = 0;
+    AudiodecM4aacInfo aacInfo{};
+    aacInfo.ui_size = sizeof(aacInfo);
+    AudiodecCtrl aacCtrl{};
+    aacCtrl.pParam = &aacParam;
+    aacCtrl.pBsiInfo = &aacInfo;
+    const int aacHandle = sceAudiodecCreateDecoderEx(liveContext, &aacCtrl, 3);
+    Require(aacHandle > 0, "CreateDecoderEx M4AAC");
+    Require(sceAudiodecClearContextEx(liveContext, static_cast<std::uint32_t>(aacHandle)) == 0, "ClearContextEx M4AAC");
+    Require(sceAudiodecDeleteDecoderEx(liveContext, static_cast<std::uint32_t>(aacHandle)) == 0, "DeleteDecoderEx M4AAC");
 
-    std::memset(lock, 0, 16);
-    bool regCaught = false;
-    try {
-        sceAudiodecRegisterCodec(context, 1);
-    } catch (const std::runtime_error&) {
-        regCaught = true;
-    }
-    Require(regCaught, "RegisterCodec reaches service");
+    Require(sceAudiodecUnregisterCodec(liveContext, 1) == 0, "UnregisterCodec AT9");
+    Require(sceAudiodecUnregisterCodec(liveContext, 1) == ErrorNotRegistered, "UnregisterCodec AT9 twice");
+    Require(sceAudiodecUnregisterCodec(liveContext, 2) == 0, "UnregisterCodec MP3");
+    Require(sceAudiodecUnregisterCodec(liveContext, 3) == 0, "UnregisterCodec M4AAC");
+    Require(sceAudiodecTerminate(liveContext) == 0, "Terminate live context");
+    Require(sceAudiodecTerminate(liveContext) == ErrorArgument, "Terminate live context twice");
 
     std::puts("libSceAudiodec.native tests passed");
     return 0;

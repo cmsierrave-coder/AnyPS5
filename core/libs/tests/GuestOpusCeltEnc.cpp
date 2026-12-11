@@ -427,6 +427,35 @@ int main() {
     Require(sceOpusCeltEncCreate(ToState(liveState), 48000, 2, callerApplication) == 0);
     ++instanceId;
     Require(sceOpusCeltEncDestroy(ToState(liveState)) == 0);
+
+    std::array<std::uint8_t, 1024> priorityState{};
+    Require(sceOpusCeltEncCreate(ToState(priorityState), 48000, 1, callerApplication) == 0);
+    opus_int32 bitrateVal = 0;
+    Require(sceOpusCeltEncCtl(ToState(priorityState), OPUS_SET_BITRATE_REQUEST, 64000) == 0);
+    Require(sceOpusCeltEncCtl(ToState(priorityState), OPUS_GET_BITRATE_REQUEST, &bitrateVal) == 0 && bitrateVal == 64000);
+    opus_int32 complexityVal = 0;
+    Require(sceOpusCeltEncCtl(ToState(priorityState), OPUS_SET_COMPLEXITY_REQUEST, 5) == 0);
+    Require(sceOpusCeltEncCtl(ToState(priorityState), OPUS_GET_COMPLEXITY_REQUEST, &complexityVal) == 0 && complexityVal == 5);
+    Require(sceOpusCeltEncCtl(ToState(priorityState), OPUS_RESET_STATE) == 0);
+    Require(sceOpusCeltEncEncodeWithPriority(ToState(priorityState), samples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u) > 2);
+    opus_uint32 finalRange = 0;
+    Require(sceOpusCeltEncCtl(ToState(priorityState), OPUS_GET_FINAL_RANGE_REQUEST, &finalRange) == 0);
+    Require(sceOpusCeltEncEncodeFloatWithPriority(ToState(priorityState), floatSamples.data(), 960, packet, static_cast<int>(sizeof(packet)), 50u) > 2);
+    Require(sceOpusCeltEncDestroy(ToState(priorityState)) == 0);
+
+    std::uint32_t msContext = 0;
+    Require(sceOpusCeltEncInitialize(&msContext) == 0);
+    std::array<std::uint8_t, 1024> msState{};
+    const std::array<std::uint8_t, 3> msMapping{0, 1, 2};
+    Require(sceOpusCeltMultistreamEncCreate(ToMultistreamState(msState), 48000, 2, 1, msMapping.data(), callerApplication) == 0);
+    opus_int32 msBitrate = 0;
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msState), OPUS_SET_BITRATE_REQUEST, 96000) == 0);
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msState), OPUS_GET_BITRATE_REQUEST, &msBitrate) == 0 && msBitrate == 96000);
+    std::array<std::uint8_t, 1024> msStateEx{};
+    Require(sceOpusCeltMultistreamEncCreateEx(&msContext, ToMultistreamState(msStateEx), 48000, 2, 1, msMapping.data(), callerApplication) == 0);
+    Require(sceOpusCeltMultistreamEncCtl(ToMultistreamState(msStateEx), OPUS_RESET_STATE) == 0);
+    Require(sceOpusCeltEncTerminate(&msContext) == 0);
+
     RequireEarlyAnswers(callerApplication);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);

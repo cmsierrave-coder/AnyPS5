@@ -4,9 +4,15 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdarg>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <stdexcept>
+#include <unordered_map>
+#include <opus_multistream.h>
 #include "prx/libc/include/General.hpp"
 
 namespace {
@@ -123,6 +129,52 @@ int multistreamCreateError(const void* state, int sampleRate, int streams, int c
     return 0;
 }
 
+struct MultistreamEncoder {
+    std::uint32_t context = 0;
+    std::unique_ptr<OpusMSEncoder, void (*)(OpusMSEncoder*)> codec{nullptr, opus_multistream_encoder_destroy};
+};
+
+std::mutex g_multistreamMutex;
+std::unordered_map<std::uint32_t, std::unique_ptr<MultistreamEncoder>> g_multistreamEncoders;
+std::uint32_t g_nextMultistreamId = 1u;
+
+bool copyOutPreservingErrno(void* guestDst, const void* hostSrc, std::size_t size) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(guestDst, hostSrc, size);
+    errno = savedErrno;
+    return copied;
+}
+
+int createMultistream(std::uint32_t contextId, void* state, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping, int application) {
+    if (const int result = multistreamCreateError(state, sampleRate, streams, coupledStreams, mapping, application); result != 0) return result;
+    const int channels = streams + coupledStreams;
+    std::array<std::uint8_t, maximumStreams> entries{};
+    if (!copyInPreservingErrno(entries.data(), mapping, static_cast<std::size_t>(channels))) throw std::runtime_error("OpusCeltEnc: unreadable channel mapping");
+
+    int opusError = OPUS_OK;
+    auto encoder = std::make_unique<MultistreamEncoder>();
+    encoder->context = contextId;
+    encoder->codec.reset(opus_multistream_encoder_create(sampleRate, channels, streams, coupledStreams, entries.data(), OPUS_APPLICATION_RESTRICTED_CELT, &opusError));
+    if (opusError == OPUS_ALLOC_FAIL) throw std::bad_alloc();
+    if (!encoder->codec || opusError != OPUS_OK) throw std::runtime_error("OpusCeltEnc: cannot create multistream encoder");
+
+    std::lock_guard lock(g_multistreamMutex);
+    std::uint32_t existingMarker = 0;
+    if (copyInPreservingErrno(&existingMarker, static_cast<const std::uint8_t*>(state) + multistreamMagicOffset, sizeof(existingMarker)) && existingMarker == codes.stateMagic) {
+        std::uint32_t existingId = 0;
+        if (copyInPreservingErrno(&existingId, state, sizeof(existingId))) {
+            g_multistreamEncoders.erase(existingId);
+        }
+    }
+    const std::uint32_t id = g_nextMultistreamId++;
+    const std::uint32_t marker = codes.stateMagic;
+    if (!copyOutPreservingErrno(state, &id, sizeof(id)) || !copyOutPreservingErrno(static_cast<std::uint8_t*>(state) + multistreamMagicOffset, &marker, sizeof(marker))) {
+        throw std::runtime_error("OpusCeltEnc: unwritable multistream state");
+    }
+    g_multistreamEncoders.emplace(id, std::move(encoder));
+    return 0;
+}
+
 } // namespace
 
 extern "C" {
@@ -155,7 +207,13 @@ int APS5_VABI sceOpusCeltEncCtl(OpusCeltEncoder* state, int request, ...) {
     if (state == nullptr) return encoderError(codes.nullErrorOffset);
     if (!hasStateMarker(state, codes.stateMagicOffset)) return encoderError(codes.destroyStateErrorOffset);
     if (outsideRequests(request) && request != requestMinusOne && request != requestMinusTwo) return encoderError(requestErrorOffset);
-    NotImplemented_nid_no_patch(__func__);
+    bool handled = false;
+    std::va_list args;
+    va_start(args, request);
+    const int result = library.Ctl(state, request, args, requestErrorOffset, handled);
+    va_end(args);
+    if (!handled) NotImplemented_nid_no_patch(__func__);
+    return result;
 }
 
 int APS5_VABI sceOpusCeltEncEncodeWithPriority(OpusCeltEncoder* state, const std::int16_t* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority) {
@@ -166,18 +224,16 @@ int APS5_VABI sceOpusCeltEncEncodeWithPriority(OpusCeltEncoder* state, const std
     if (priority < lowestPriority || priority > highestPriority) return encoderError(priorityErrorOffset);
     if (!hasStateMarker(state, codes.stateMagicOffset)) return encoderError(codes.destroyStateErrorOffset);
     if (!acceptedPriorityFrame(guestStateWord(state, codes.stateRateOffset), static_cast<std::uint32_t>(frameSize))) return encoderError(codes.frameErrorOffset);
-    NotImplemented_nid_no_patch(__func__);
+    return library.Encode(state, samples, frameSize, data, maxDataBytes);
 }
 
 int APS5_VABI sceOpusCeltEncEncodeFloatWithPriority(OpusCeltEncoder* state, const float* samples, int frameSize, std::uint8_t* data, int maxDataBytes, std::uint32_t priority) {
-    (void)data;
-    (void)maxDataBytes;
-    (void)priority;
     if (state == nullptr) return encoderError(codes.nullErrorOffset);
     if (samples == nullptr) return encoderError(codes.nullSamplesErrorOffset);
     if (frameSize == 0) return encoderError(codes.frameErrorOffset);
     if (!hasStateMarker(state, codes.stateMagicOffset)) return encoderError(codes.destroyStateErrorOffset);
-    NotImplemented_nid_no_patch(__func__);
+    if (priority < lowestPriority || priority > highestPriority) return encoderError(priorityErrorOffset);
+    return library.EncodeFloat(state, samples, frameSize, data, maxDataBytes);
 }
 
 int APS5_VABI sceOpusCeltEncGetAjmContext(const OpusCeltEncoder* state, std::uint32_t* context) {
@@ -195,21 +251,39 @@ int APS5_VABI sceOpusCeltEncGetAjmContext(const OpusCeltEncoder* state, std::uin
 }
 
 int APS5_VABI sceOpusCeltMultistreamEncCreate(OpusCeltMultistreamEncoder* state, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping, int application) {
-    if (const int result = multistreamCreateError(state, sampleRate, streams, coupledStreams, mapping, application); result != 0) return result;
-    NotImplemented_nid_no_patch(__func__);
+    return createMultistream(0u, state, sampleRate, streams, coupledStreams, mapping, application);
 }
 
 int APS5_VABI sceOpusCeltMultistreamEncCtl(OpusCeltMultistreamEncoder* state, int request, ...) {
     if (state == nullptr) return encoderError(codes.nullErrorOffset);
     if (!hasStateMarker(state, multistreamMagicOffset)) return encoderError(codes.destroyStateErrorOffset);
     if (outsideRequests(request) && request != requestMinusOne) return encoderError(requestErrorOffset);
-    NotImplemented_nid_no_patch(__func__);
+    const std::uint32_t id = guestStateWord(state, 0u);
+    std::lock_guard lock(g_multistreamMutex);
+    const auto found = g_multistreamEncoders.find(id);
+    if (found == g_multistreamEncoders.end()) throw std::runtime_error("OpusCeltEnc: multistream state does not reference a live encoder");
+    bool handled = false;
+    std::va_list args;
+    va_start(args, request);
+    const int result = library.ApplyGenericCtl(
+        found->second->codec.get(),
+        [](OpusMSEncoder* enc, int req, auto... params) { return opus_multistream_encoder_ctl(enc, req, params...); },
+        request,
+        args,
+        requestErrorOffset,
+        handled);
+    va_end(args);
+    if (!handled) NotImplemented_nid_no_patch(__func__);
+    return result;
 }
 
 int APS5_VABI sceOpusCeltMultistreamEncCreateEx(const std::uint32_t* context, OpusCeltMultistreamEncoder* state, int sampleRate, int streams, int coupledStreams, const std::uint8_t* mapping, int application) {
     if (context == nullptr) return encoderError(codes.nullErrorOffset);
     if (const int result = multistreamCreateError(state, sampleRate, streams, coupledStreams, mapping, application); result != 0) return result;
-    NotImplemented_nid_no_patch(__func__);
+    std::uint32_t contextId = 0;
+    if (!copyInPreservingErrno(&contextId, context, sizeof(contextId))) throw std::runtime_error("OpusCeltEnc: unreadable context");
+    if (!library.HasContext(contextId)) throw std::runtime_error("OpusCeltEnc: unknown context");
+    return createMultistream(contextId, state, sampleRate, streams, coupledStreams, mapping, application);
 }
 
 } // extern "C"
