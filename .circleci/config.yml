@@ -1,0 +1,49 @@
+version: 2.1
+
+jobs:
+  linux-game-libraries:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - checkout
+      - run:
+          name: Install the Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales fonts-noto-core fonts-noto-cjk
+      - run:
+          name: Key the caches on the submodule revisions
+          command: git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules > /tmp/anyps5-submodules
+      - restore_cache:
+          keys:
+            - anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+      - run:
+          name: Check out dependencies
+          command: |
+            git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60               -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git               submodule update --init --recursive --depth 1 --jobs 8
+      - run:
+          name: Configure AnyPS5
+          command: |
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON               -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache               '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+      - run:
+          name: Build and test selected game libraries
+          command: |
+            cmake --build build --parallel 4 --target guest_system_font_tests guest_acm_tests ngs2_custom_tests guest_sce_v2_iomanip_tests guest_playgo_tests
+            mkdir -p build/test-results
+            ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error               -R '^(guest_system_font|guest_acm|ngs2_custom|guest_sce_v2_iomanip|guest_playgo)$' --output-junit test-results/game-library-tests.xml
+      - store_test_results:
+          path: build/test-results
+      - save_cache:
+          key: anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+          paths:
+            - /home/circleci/.cache/ccache
+            - build/externals
+
+workflows:
+  game-libraries-linux:
+    jobs:
+      - linux-game-libraries
