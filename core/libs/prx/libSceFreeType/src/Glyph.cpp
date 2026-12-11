@@ -4,6 +4,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 
 #include FT_GLYPH_H
+#include FT_STROKER_H
 
 #include <algorithm>
 #include <bit>
@@ -93,6 +94,88 @@ Glyph& Register(GuestLibrary* library, bool isBitmap, std::size_t pointCount) {
     owner->points.resize(pointCount);
     auto* address = owner->Root();
     return *glyphs.emplace(address, std::move(owner)).first->second;
+}
+
+template <typename THost> THost HostFixedOrPos(std::int64_t value, const char* function) {
+    if (!std::in_range<THost>(value)) NotImplemented_nid_no_patch(function);
+    return static_cast<THost>(value);
+}
+
+void PublishFromHost(Glyph& target, const char* function) {
+    *target.Root() = {target.library, target.host->clazz, static_cast<std::uint32_t>(target.host->format),
+                      {target.host->advance.x, target.host->advance.y}};
+    if (target.isBitmap) {
+        const auto* native = reinterpret_cast<FT_BitmapGlyph>(target.host.get());
+        target.bitmap.left = native->left;
+        target.bitmap.top = native->top;
+        const auto& image = native->bitmap;
+        target.bitmap.bitmap = {image.rows, image.width, image.pitch, image.buffer, image.num_grays,
+                                image.pixel_mode, image.palette_mode, image.palette};
+    } else {
+        const auto& native = reinterpret_cast<FT_OutlineGlyph>(target.host.get())->outline;
+        target.points.resize(static_cast<std::size_t>(native.n_points));
+        for (std::size_t i = 0; i < target.points.size(); ++i) {
+            target.points[i] = {native.points[i].x, native.points[i].y};
+        }
+        target.outline.outline = {Count<std::uint16_t>(native.n_contours, function),
+                                  Count<std::uint16_t>(native.n_points, function),
+                                  target.points.empty() ? nullptr : target.points.data(),
+                                  reinterpret_cast<unsigned char*>(native.tags),
+                                  reinterpret_cast<std::uint16_t*>(native.contours),
+                                  native.flags};
+    }
+}
+
+void SyncHostFromGuest(Glyph& owner, const char* function) {
+    const GuestVector advance = owner.Root()->advance;
+    owner.host->advance = {HostFixedOrPos<FT_Pos>(advance.x, function), HostFixedOrPos<FT_Pos>(advance.y, function)};
+    if (owner.isBitmap) return;
+    auto& native = reinterpret_cast<FT_OutlineGlyph>(owner.host.get())->outline;
+    const auto& outline = owner.outline.outline;
+    const auto nPoints = static_cast<std::size_t>(native.n_points);
+    if (nPoints != outline.n_points) NotImplemented_nid_no_patch(function);
+    if (nPoints != 0) {
+        if (!outline.points) NotImplemented_nid_no_patch(function);
+        std::vector<GuestVector> guestPoints(nPoints);
+        if (!GuestCopyIn_nid_no_patch(guestPoints.data(), outline.points, guestPoints.size() * sizeof(GuestVector))) {
+            NotImplemented_nid_no_patch(function);
+        }
+        for (std::size_t i = 0; i < nPoints; ++i) {
+            native.points[i] = {HostFixedOrPos<FT_Pos>(guestPoints[i].x, function),
+                                HostFixedOrPos<FT_Pos>(guestPoints[i].y, function)};
+        }
+    }
+}
+
+template <typename TStroke>
+int StrokeGlyph(GuestGlyphRec** pglyph, const char* function, TStroke stroke) {
+    if (!pglyph) return FT_Err_Invalid_Argument;
+    GuestGlyphRec* source = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&source, pglyph, sizeof(source))) return FT_Err_Invalid_Argument;
+    if (!source || !source->clazz) {
+        FT_Glyph working = nullptr;
+        return stroke(&working);
+    }
+    GuestArena::HostWrite write(pglyph, sizeof(*pglyph));
+    if (!write.Open() || !GuestWritable_nid_no_patch(pglyph, sizeof(*pglyph))) return FT_Err_Invalid_Argument;
+
+    std::lock_guard lock(glyphMutex);
+    auto& owner = Find(source, function);
+    SyncHostFromGuest(owner, function);
+    FT_Glyph working = owner.host.get();
+    const FT_Error error = stroke(&working);
+    if (error != 0) return error;
+    if (working == owner.host.get()) return 0;
+
+    auto& stroked = Register(owner.library, working->format == FT_GLYPH_FORMAT_BITMAP, 0);
+    auto* targetAddress = stroked.Root();
+    stroked.host.reset(working);
+    PublishFromHost(stroked, function);
+    if (!GuestCopyOut_nid_no_patch(pglyph, &targetAddress, sizeof(targetAddress))) {
+        glyphs.erase(targetAddress);
+        return FT_Err_Invalid_Argument;
+    }
+    return 1;
 }
 
 }
@@ -260,6 +343,94 @@ void APS5_VABI FT_Done_Glyph_nid_postfix(GuestGlyphRec* glyph) {
             (outline.flags & FT_OUTLINE_OWNER) != (native.flags & FT_OUTLINE_OWNER)) NotImplemented_nid_no_patch(__func__);
     }
     glyphs.erase(glyph);
+}
+
+int APS5_VABI FreeTypeGlyphTransform_nid_no_patch(GuestGlyphRec* glyph, const GuestMatrix* matrix, const GuestVector* delta) {
+    if (!glyph) return FT_Err_Invalid_Argument;
+    GuestGlyphRec glyphHeader{};
+    if (!GuestCopyIn_nid_no_patch(&glyphHeader, glyph, sizeof(glyphHeader)) || !glyphHeader.clazz) return FT_Err_Invalid_Argument;
+    FT_Matrix nativeMatrix{};
+    FT_Vector nativeDelta{};
+    if (matrix) {
+        GuestMatrix guestMatrix{};
+        if (!GuestCopyIn_nid_no_patch(&guestMatrix, matrix, sizeof(guestMatrix))) return FT_Err_Invalid_Argument;
+        nativeMatrix = {HostFixedOrPos<FT_Fixed>(guestMatrix.xx, __func__), HostFixedOrPos<FT_Fixed>(guestMatrix.xy, __func__),
+                        HostFixedOrPos<FT_Fixed>(guestMatrix.yx, __func__), HostFixedOrPos<FT_Fixed>(guestMatrix.yy, __func__)};
+    }
+    if (delta) {
+        GuestVector guestDelta{};
+        if (!GuestCopyIn_nid_no_patch(&guestDelta, delta, sizeof(guestDelta))) return FT_Err_Invalid_Argument;
+        nativeDelta = {HostFixedOrPos<FT_Pos>(guestDelta.x, __func__), HostFixedOrPos<FT_Pos>(guestDelta.y, __func__)};
+    }
+    std::lock_guard lock(glyphMutex);
+    auto& owner = Find(glyph, __func__);
+    SyncHostFromGuest(owner, __func__);
+    const FT_Error error = FT_Glyph_Transform(owner.host.get(), matrix ? &nativeMatrix : nullptr, delta ? &nativeDelta : nullptr);
+    if (error == 0) PublishFromHost(owner, __func__);
+    return error;
+}
+
+int APS5_VABI FreeTypeGlyphStroke_nid_no_patch(GuestGlyphRec** pglyph, void* stroker, std::uint8_t destroy) {
+    GuestGlyphRec* source = nullptr;
+    if (pglyph) GuestCopyIn_nid_no_patch(&source, pglyph, sizeof(source));
+    const int status = StrokeGlyph(pglyph, __func__, [stroker, destroy](FT_Glyph* working) {
+        return FT_Glyph_Stroke(working, static_cast<FT_Stroker>(stroker), *working ? 0 : destroy);
+    });
+    if (status <= 0) return status;
+    if (destroy != 0 && source) {
+        std::lock_guard lock(glyphMutex);
+        glyphs.erase(source);
+    }
+    return 0;
+}
+
+int APS5_VABI FreeTypeGlyphStrokeBorder_nid_no_patch(GuestGlyphRec** pglyph, void* stroker, std::uint8_t inside, std::uint8_t destroy) {
+    GuestGlyphRec* source = nullptr;
+    if (pglyph) GuestCopyIn_nid_no_patch(&source, pglyph, sizeof(source));
+    const int status = StrokeGlyph(pglyph, __func__, [stroker, inside, destroy](FT_Glyph* working) {
+        return FT_Glyph_StrokeBorder(working, static_cast<FT_Stroker>(stroker), inside, *working ? 0 : destroy);
+    });
+    if (status <= 0) return status;
+    if (destroy != 0 && source) {
+        std::lock_guard lock(glyphMutex);
+        glyphs.erase(source);
+    }
+    return 0;
+}
+
+int APS5_VABI FreeTypeGlyphToBitmap_nid_no_patch(GuestGlyphRec** theGlyph, std::int32_t renderMode, const GuestVector* origin, std::uint8_t destroy) {
+    if (!theGlyph) return FT_Err_Invalid_Argument;
+    GuestGlyphRec* source = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&source, theGlyph, sizeof(source))) return FT_Err_Invalid_Argument;
+    if (!source || !source->clazz) return FT_Err_Invalid_Argument;
+    FT_Vector nativeOrigin{};
+    if (origin) {
+        GuestVector guestOrigin{};
+        if (!GuestCopyIn_nid_no_patch(&guestOrigin, origin, sizeof(guestOrigin))) return FT_Err_Invalid_Argument;
+        nativeOrigin = {HostFixedOrPos<FT_Pos>(guestOrigin.x, __func__), HostFixedOrPos<FT_Pos>(guestOrigin.y, __func__)};
+    }
+    GuestArena::HostWrite write(theGlyph, sizeof(*theGlyph));
+    if (!write.Open() || !GuestWritable_nid_no_patch(theGlyph, sizeof(*theGlyph))) return FT_Err_Invalid_Argument;
+
+    std::lock_guard lock(glyphMutex);
+    auto& owner = Find(source, __func__);
+    if (owner.isBitmap) return 0;
+    SyncHostFromGuest(owner, __func__);
+    FT_Glyph working = owner.host.get();
+    const FT_Error error = FT_Glyph_To_Bitmap(&working, static_cast<FT_Render_Mode>(renderMode), origin ? &nativeOrigin : nullptr, 0);
+    if (error != 0) return error;
+    if (working == owner.host.get()) return 0;
+
+    auto& bitmapGlyph = Register(owner.library, working->format == FT_GLYPH_FORMAT_BITMAP, 0);
+    auto* targetAddress = bitmapGlyph.Root();
+    bitmapGlyph.host.reset(working);
+    PublishFromHost(bitmapGlyph, __func__);
+    if (!GuestCopyOut_nid_no_patch(theGlyph, &targetAddress, sizeof(targetAddress))) {
+        glyphs.erase(targetAddress);
+        return FT_Err_Invalid_Argument;
+    }
+    if (destroy != 0) glyphs.erase(source);
+    return 0;
 }
 
 }

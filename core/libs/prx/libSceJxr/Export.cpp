@@ -45,6 +45,8 @@
 #include "prx/libc/include/General.hpp"
 
 extern "C" std::int64_t PKImageEncode_Transcode_impl_nid_no_patch(void* encoder, void* converter, void* rectangle);
+extern "C" std::int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourceGuid, std::uint32_t index, const void** targetGuid);
+extern "C" void JxrDecodeGuestSetStreamOwner_nid_no_patch(void* decoder, std::int32_t owner);
 
 namespace {
 constexpr std::int64_t WmpErrSuccess = 0;
@@ -98,10 +100,6 @@ TSlot Slot(TFunction* function) {
 std::int64_t AllocateZeroed(void** out, std::size_t size) {
     *out = calloc_nid_postfix(1, size);
     return *out ? WmpErrSuccess : WmpErrOutOfMemory;
-}
-
-std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream**, const char*, const char*) {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 std::int64_t APS5_VABI CloseWS_Memory_nid_no_patch(Jxr::Stream** stream) {
@@ -210,8 +208,55 @@ std::int64_t APS5_VABI PKCodecFactory_CreateCodec_nid_postfix(const std::uint32_
     return WmpErrUnsupportedFormat;
 }
 
-int APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix(const char* filename, void** decoder) {
+    if (!filename || !decoder) APS5_INVALID_ARG_EX;
+    GuestArena::HostWrite write(decoder, sizeof(*decoder));
+    if (!write.Open() || !GuestWritable_nid_no_patch(decoder, sizeof(*decoder))) APS5_INVALID_ARG_EX;
+
+    std::string path;
+    for (std::size_t i = 0; i < 65536; ++i) {
+        char ch = '\0';
+        if (!GuestCopyIn_nid_no_patch(&ch, filename + i, 1)) APS5_INVALID_ARG_EX;
+        if (ch == '\0') break;
+        path.push_back(ch);
+    }
+
+    const char* extension = std::strrchr(path.c_str(), '.');
+    if (!extension) return WmpErrUnsupportedFormat;
+
+    const std::uint32_t* iid = nullptr;
+    auto err = GetImageDecodeIID_nid_postfix(extension, &iid);
+    if (err < 0) return err;
+
+    Jxr::Stream* stream = nullptr;
+    err = CreateStreamFromFilename_nid_no_patch(&stream, path.c_str(), "rb");
+    if (err < 0) return err;
+
+    void* created = nullptr;
+    err = PKCodecFactory_CreateCodec_nid_postfix(iid, &created);
+    if (err < 0) {
+        if (stream && stream->close) stream->close(&stream);
+        return err;
+    }
+
+    using DecodeInit = std::int64_t (APS5_VABI*)(void*, Jxr::Stream*);
+    using DecodeRelease = std::int64_t (APS5_VABI*)(void**);
+    DecodeInit initialize = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&initialize, created, sizeof(initialize)) || !initialize) APS5_INVALID_ARG_EX;
+    err = initialize(created, stream);
+    if (err < 0) {
+        DecodeRelease release = nullptr;
+        if (GuestCopyIn_nid_no_patch(&release, static_cast<std::uint8_t*>(created) + 10 * sizeof(void*), sizeof(release)) &&
+            release) {
+            release(&created);
+        }
+        if (stream && stream->close) stream->close(&stream);
+        return err;
+    }
+
+    JxrDecodeGuestSetStreamOwner_nid_no_patch(created, 1);
+    if (!GuestCopyOut_nid_no_patch(decoder, &created, sizeof(created))) APS5_INVALID_ARG_EX;
+    return WmpErrSuccess;
 }
 
 std::int64_t APS5_VABI PKCodecFactory_CreateFormatConverter_nid_postfix(void** converter) {
@@ -305,8 +350,19 @@ std::int64_t APS5_VABI PKFormatConverter_Copy_nid_postfix(JxrGuestFormatConverte
     return result;
 }
 
-int APS5_VABI PKFormatConverter_EnumConversions_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI PKFormatConverter_EnumConversions_nid_postfix(const JxrGuestGuid* sourcePixelFormat,
+                                                                     std::uint32_t index,
+                                                                     const JxrGuestGuid** targetPixelFormat) {
+    if (!sourcePixelFormat || !targetPixelFormat) APS5_INVALID_ARG_EX;
+    JxrGuestGuid source{};
+    if (!GuestCopyIn_nid_no_patch(&source, sourcePixelFormat, sizeof(source))) APS5_INVALID_ARG_EX;
+    GuestArena::HostWrite write(targetPixelFormat, sizeof(*targetPixelFormat));
+    if (!write.Open() || !GuestWritable_nid_no_patch(targetPixelFormat, sizeof(*targetPixelFormat))) APS5_INVALID_ARG_EX;
+    const void* target = nullptr;
+    const auto err = JxrFormatConverterEnumConversions_nid_no_patch(&source, index, &target);
+    const auto* guestTarget = static_cast<const JxrGuestGuid*>(target);
+    if (!GuestCopyOut_nid_no_patch(targetPixelFormat, &guestTarget, sizeof(guestTarget))) APS5_INVALID_ARG_EX;
+    return err;
 }
 
 std::int64_t APS5_VABI PKFormatConverter_GetPixelFormat_nid_postfix(JxrGuestFormatConverter* converter, JxrGuestGuid* pixelFormat) {
@@ -385,20 +441,12 @@ std::int64_t APS5_VABI PKImageDecode_Copy_nid_postfix(void*, const void*, std::u
     return WmpErrAbstractMethod;
 }
 
-int APS5_VABI PKImageDecode_Create_WMP_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 std::int64_t APS5_VABI PKImageDecode_SelectFrame_nid_postfix(void* decoder, std::uint32_t frame) {
     return WmpErrSuccess;
 }
 
 std::int64_t APS5_VABI PKImageEncode_CreateNewFrame_nid_postfix(void* encoder, void* param, std::size_t paramSize) {
     return WmpErrSuccess;
-}
-
-int APS5_VABI PKImageEncode_Create_WMP_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 std::int64_t APS5_VABI PKImageEncode_SetEXIFMetadata_WMP_nid_postfix(

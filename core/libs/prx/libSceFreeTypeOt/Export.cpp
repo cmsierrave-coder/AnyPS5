@@ -110,37 +110,37 @@ int APS5_VABI sceFreeTypeOtUnknown_ZhtAXOoLNyo_nid_no_patch() {
 }
 APS5_EXPORT("ZhtAXOoLNyo", sceFreeTypeOtUnknown_ZhtAXOoLNyo_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtGlyphSlotEmbolden_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI sceFreeTypeOtGlyphSlotEmbolden_nid_no_patch(FreeType::GuestGlyphSlotRec* slot) {
+    FT_GlyphSlot_Embolden_nid_postfix(slot);
 }
 APS5_EXPORT("73vg+nRH68g", sceFreeTypeOtGlyphSlotEmbolden_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtGlyphSlotOblique_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI sceFreeTypeOtGlyphSlotOblique_nid_no_patch(FreeType::GuestGlyphSlotRec* slot) {
+    FT_GlyphSlot_Oblique_nid_postfix(slot);
 }
 APS5_EXPORT("wBKAYO7yEXw", sceFreeTypeOtGlyphSlotOblique_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtGlyphGetCBox_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI sceFreeTypeOtGlyphGetCBox_nid_no_patch(FreeType::GuestGlyphRec* glyph, std::uint32_t mode, FreeType::GuestBBox* box) {
+    FT_Glyph_Get_CBox_nid_postfix(glyph, mode, box);
 }
 APS5_EXPORT("avLzN0tTxLI", sceFreeTypeOtGlyphGetCBox_nid_no_patch);
 
-int APS5_VABI FT_Glyph_Stroke_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI FT_Glyph_Stroke_nid_postfix(FreeType::GuestGlyphRec** pglyph, void* stroker, std::uint8_t destroy) {
+    return FreeTypeGlyphStroke_nid_no_patch(pglyph, stroker, destroy);
 }
 
-int APS5_VABI sceFreeTypeOtGlyphStrokeBorder_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceFreeTypeOtGlyphStrokeBorder_nid_no_patch(FreeType::GuestGlyphRec** pglyph, void* stroker, std::uint8_t inside, std::uint8_t destroy) {
+    return FreeTypeGlyphStrokeBorder_nid_no_patch(pglyph, stroker, inside, destroy);
 }
 APS5_EXPORT("BBRhYfYBDgU", sceFreeTypeOtGlyphStrokeBorder_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtGlyphToBitmap_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceFreeTypeOtGlyphToBitmap_nid_no_patch(FreeType::GuestGlyphRec** theGlyph, std::int32_t renderMode, const FreeType::GuestVector* origin, std::uint8_t destroy) {
+    return FreeTypeGlyphToBitmap_nid_no_patch(theGlyph, renderMode, origin, destroy);
 }
 APS5_EXPORT("c1nbr8oSWlg", sceFreeTypeOtGlyphToBitmap_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtGlyphTransform_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceFreeTypeOtGlyphTransform_nid_no_patch(FreeType::GuestGlyphRec* glyph, const FreeType::GuestMatrix* matrix, const FreeType::GuestVector* delta) {
+    return FreeTypeGlyphTransform_nid_no_patch(glyph, matrix, delta);
 }
 APS5_EXPORT("AVEEb57HhUw", sceFreeTypeOtGlyphTransform_nid_no_patch);
 
@@ -159,8 +159,8 @@ int APS5_VABI sceFreeTypeOtUnknown_4LY5pyZ5IQk_nid_no_patch() {
 }
 APS5_EXPORT("4LY5pyZ5IQk", sceFreeTypeOtUnknown_4LY5pyZ5IQk_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtNewLibrary_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceFreeTypeOtNewLibrary_nid_no_patch(FreeType::GuestMemoryRec* memory, FreeType::GuestLibrary** alibrary) {
+    return FreeTypeNewLibrary_nid_no_patch(memory, alibrary);
 }
 APS5_EXPORT("yrtsLmTfa48", sceFreeTypeOtNewLibrary_nid_no_patch);
 
@@ -174,8 +174,8 @@ int APS5_VABI sceFreeTypeOtUnknown_g8eLxL9VAhU_nid_no_patch() {
 }
 APS5_EXPORT("g8eLxL9VAhU", sceFreeTypeOtUnknown_g8eLxL9VAhU_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtOpenFace_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceFreeTypeOtOpenFace_nid_no_patch(FreeType::GuestLibrary* library, const FreeType::GuestOpenArgs* args, std::int64_t faceIndex, FreeType::GuestFaceRec** aface) {
+    return FT_Open_Face_nid_postfix(library, args, faceIndex, aface);
 }
 APS5_EXPORT("OeNH41MA2Vs", sceFreeTypeOtOpenFace_nid_no_patch);
 

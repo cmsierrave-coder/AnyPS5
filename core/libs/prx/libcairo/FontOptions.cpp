@@ -1,6 +1,7 @@
 #include "prx/libcairo/include/ContextFontOptions.hpp"
 #include "prx/libcairo/include/InventoryExports.hpp"
 #include "prx/libcairo/include/FontOptions.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cstdlib>
 
 namespace {
@@ -88,6 +89,18 @@ void APS5_VABI cairo_set_font_options(CairoContext* context, const cairo_font_op
             storage->antialias, storage->subpixel_order, storage->hint_style, storage->hint_metrics};
         CairoContextSetFontOptions(context, &values);
     }
+}
+
+void APS5_VABI cairo_scaled_font_get_font_options(CairoScaledFont* scaledFont, cairo_font_options_t* options) {
+    if (!scaledFont) NotImplemented_nid_no_patch(__func__);
+    if (Invalid(options)) return;
+    CairoContextFontOptions values{};
+    CairoScaledFontGetFontOptions(scaledFont, values);
+    auto* storage = Storage(options);
+    storage->antialias = static_cast<cairo_antialias_t>(values.antialias);
+    storage->subpixel_order = static_cast<cairo_subpixel_order_t>(values.subpixelOrder);
+    storage->hint_style = static_cast<cairo_hint_style_t>(values.hintStyle);
+    storage->hint_metrics = static_cast<cairo_hint_metrics_t>(values.hintMetrics);
 }
 
 }

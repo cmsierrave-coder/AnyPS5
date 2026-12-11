@@ -1,4 +1,5 @@
 #include "prx/libcairo/include/ContextFontOptions.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <CairoBackend.h>
 
@@ -26,4 +27,16 @@ void CairoContextSetFontOptions(CairoContext* context, const CairoContextFontOpt
 
 void CairoContextSetFontOptionsError(CairoContext* context) {
     aps5_cairo_set_font_options(Backend(context), aps5_cairo_font_options_copy(nullptr));
+}
+
+void CairoScaledFontGetFontOptions(CairoScaledFont* font, CairoContextFontOptions& options) {
+    if (!font) NotImplemented_nid_no_patch(__func__);
+    cairo_font_options_t* backend = aps5_cairo_font_options_create();
+    if (!backend) NotImplemented_nid_no_patch(__func__);
+    aps5_cairo_scaled_font_get_font_options(reinterpret_cast<cairo_scaled_font_t*>(font), backend);
+    options.antialias = aps5_cairo_font_options_get_antialias(backend);
+    options.subpixelOrder = aps5_cairo_font_options_get_subpixel_order(backend);
+    options.hintStyle = aps5_cairo_font_options_get_hint_style(backend);
+    options.hintMetrics = aps5_cairo_font_options_get_hint_metrics(backend);
+    aps5_cairo_font_options_destroy(backend);
 }

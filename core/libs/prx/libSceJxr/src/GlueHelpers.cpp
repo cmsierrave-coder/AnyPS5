@@ -3,13 +3,16 @@
 #include "ConverterCallbacks.h"
 #include "DecodeCallbacks.h"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceJxr/include/GuidExports.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 extern "C" {
 const void* JxrHashLookup_nid_no_patch(std::uint8_t hash);
@@ -42,6 +45,19 @@ std::int64_t JxrDecodeRelease_nid_no_patch(void** decoder);
 std::int64_t JxrDecodeCreateGuest_nid_no_patch(void** decoder, const JxrDecodeCallbacks* callbacks);
 std::int64_t JxrDecodeCopy_nid_no_patch(void* decoder, const void* rectangle, std::uint8_t* buffer, std::uint32_t stride);
 std::int64_t JxrDecodeSelectFrame_nid_no_patch(void* decoder, std::uint32_t frame);
+std::int64_t JxrWmpDecodeCreate_nid_no_patch(void** guestOut, void** nativeOut, const JxrDecodeCallbacks* callbacks, void* getRawStream);
+std::int64_t JxrWmpDecodeInitialize_nid_no_patch(void* guest, void* pairPtr, void* guestStream);
+std::int64_t JxrWmpDecodeGetPixelFormat_nid_no_patch(void* guest, void* pairPtr, void* format);
+std::int64_t JxrWmpDecodeGetSize_nid_no_patch(void* guest, void* pairPtr, std::int32_t* width, std::int32_t* height);
+std::int64_t JxrWmpDecodeGetResolution_nid_no_patch(void* guest, void* pairPtr, float* x, float* y);
+std::int64_t JxrWmpDecodeGetColorContext_nid_no_patch(void* guest, void* pairPtr, std::uint8_t* buffer, std::uint32_t* size);
+std::int64_t JxrWmpDecodeGetDescriptiveMetadata_nid_no_patch(void* guest, void* pairPtr, void* metadata);
+std::int64_t JxrWmpDecodeGetRawStream_nid_no_patch(void* guest, void* pairPtr, void** streamOut);
+std::int64_t JxrWmpDecodeCopy_nid_no_patch(void* guest, void* pairPtr, const void* rect, std::uint8_t* buffer, std::uint32_t stride);
+std::int64_t JxrWmpDecodeGetFrameCount_nid_no_patch(void* guest, void* pairPtr, std::uint32_t* count);
+std::int64_t JxrWmpDecodeSelectFrame_nid_no_patch(void* guest, void* pairPtr, std::uint32_t frame);
+std::int64_t JxrWmpDecodeRelease_nid_no_patch(void** guestPtr, void* pairPtr);
+void* JxrWmpDecodeNativeHandle_nid_no_patch(void* pairPtr);
 
 void* JxrGuestCalloc_nid_no_patch(std::size_t count, std::size_t size) {
     return calloc_nid_postfix(count, size);
@@ -169,6 +185,135 @@ std::int64_t APS5_VABI DecodeSelectFrameGuest(void* decoder, std::uint32_t frame
     return JxrDecodeSelectFrame_nid_no_patch(decoder, frame);
 }
 
+std::mutex wmpDecoderMutex;
+std::unordered_map<void*, void*> wmpDecoders;
+
+void* FindWmpDecoderPair(void* decoder, const char* function) {
+    if (!decoder) throw std::invalid_argument(std::string(function) + " requires a decoder");
+    std::lock_guard lock(wmpDecoderMutex);
+    const auto it = wmpDecoders.find(decoder);
+    if (it == wmpDecoders.end()) NotImplemented_nid_no_patch(function);
+    return it->second;
+}
+
+std::int64_t APS5_VABI WmpDecodeInitializeGuest(void* decoder, void* streamPtr) {
+    auto* stream = static_cast<Jxr::Stream*>(streamPtr);
+    if (!decoder || !stream) throw std::invalid_argument("PKImageDecode_Initialize requires a decoder and a stream");
+    if (!JxrDecodeStreamHasGetPos_nid_no_patch(stream)) throw std::invalid_argument("PKImageDecode_Initialize requires a stream GetPos callback");
+    return JxrWmpDecodeInitialize_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), stream);
+}
+
+std::int64_t APS5_VABI WmpDecodeGetPixelFormatGuest(void* decoder, void* pixelFormat) {
+    if (!decoder || !pixelFormat) throw std::invalid_argument("PKImageDecode_GetPixelFormat requires a decoder and an output");
+    GuestArena::HostWrite write(pixelFormat, sizeof(JxrGuestGuid));
+    if (!write.Open() || !GuestWritable_nid_no_patch(pixelFormat, sizeof(JxrGuestGuid))) {
+        throw std::invalid_argument("PKImageDecode_GetPixelFormat requires a writable output");
+    }
+    JxrGuestGuid format{};
+    const auto err = JxrWmpDecodeGetPixelFormat_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), &format);
+    if (err >= 0 && !GuestCopyOut_nid_no_patch(pixelFormat, &format, sizeof(format))) {
+        throw std::invalid_argument("PKImageDecode_GetPixelFormat failed to write output");
+    }
+    return err;
+}
+
+std::int64_t APS5_VABI WmpDecodeGetSizeGuest(void* decoder, std::int32_t* width, std::int32_t* height) {
+    if (!decoder || !width || !height) throw std::invalid_argument("PKImageDecode_GetSize requires a decoder and outputs");
+    GuestArena::HostWrite writeWidth(width, sizeof(*width));
+    GuestArena::HostWrite writeHeight(height, sizeof(*height));
+    if (!writeWidth.Open() || !writeHeight.Open() ||
+        !GuestWritable_nid_no_patch(width, sizeof(*width)) || !GuestWritable_nid_no_patch(height, sizeof(*height))) {
+        throw std::invalid_argument("PKImageDecode_GetSize requires writable outputs");
+    }
+    std::int32_t w = 0;
+    std::int32_t h = 0;
+    const auto err = JxrWmpDecodeGetSize_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), &w, &h);
+    if (err >= 0 && (!GuestCopyOut_nid_no_patch(width, &w, sizeof(w)) || !GuestCopyOut_nid_no_patch(height, &h, sizeof(h)))) {
+        throw std::invalid_argument("PKImageDecode_GetSize failed to write outputs");
+    }
+    return err;
+}
+
+std::int64_t APS5_VABI WmpDecodeGetResolutionGuest(void* decoder, float* resolutionX, float* resolutionY) {
+    if (!decoder || !resolutionX || !resolutionY) throw std::invalid_argument("PKImageDecode_GetResolution requires a decoder and outputs");
+    GuestArena::HostWrite writeX(resolutionX, sizeof(*resolutionX));
+    GuestArena::HostWrite writeY(resolutionY, sizeof(*resolutionY));
+    if (!writeX.Open() || !writeY.Open() ||
+        !GuestWritable_nid_no_patch(resolutionX, sizeof(*resolutionX)) || !GuestWritable_nid_no_patch(resolutionY, sizeof(*resolutionY))) {
+        throw std::invalid_argument("PKImageDecode_GetResolution requires writable outputs");
+    }
+    float x = 0.0f;
+    float y = 0.0f;
+    const auto err = JxrWmpDecodeGetResolution_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), &x, &y);
+    if (err >= 0 && (!GuestCopyOut_nid_no_patch(resolutionX, &x, sizeof(x)) || !GuestCopyOut_nid_no_patch(resolutionY, &y, sizeof(y)))) {
+        throw std::invalid_argument("PKImageDecode_GetResolution failed to write outputs");
+    }
+    return err;
+}
+
+std::int64_t APS5_VABI WmpDecodeGetColorContextGuest(void* decoder, std::uint8_t* buffer, std::uint32_t* size) {
+    return JxrWmpDecodeGetColorContext_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), buffer, size);
+}
+
+std::int64_t APS5_VABI WmpDecodeGetDescriptiveMetadataGuest(void* decoder, void* metadata) {
+    return JxrWmpDecodeGetDescriptiveMetadata_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), metadata);
+}
+
+std::int64_t APS5_VABI WmpDecodeGetRawStreamGuest(void* decoder, void** streamOut) {
+    if (!decoder || !streamOut) throw std::invalid_argument("PKImageDecode_GetRawStream requires a decoder and an output");
+    GuestArena::HostWrite write(streamOut, sizeof(*streamOut));
+    if (!write.Open() || !GuestWritable_nid_no_patch(streamOut, sizeof(*streamOut))) {
+        throw std::invalid_argument("PKImageDecode_GetRawStream requires a writable output");
+    }
+    void* raw = nullptr;
+    const auto err = JxrWmpDecodeGetRawStream_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), &raw);
+    if (err >= 0 && !GuestCopyOut_nid_no_patch(streamOut, &raw, sizeof(raw))) {
+        throw std::invalid_argument("PKImageDecode_GetRawStream failed to write output");
+    }
+    return err;
+}
+
+std::int64_t APS5_VABI WmpDecodeCopyGuest(void* decoder, const void* rectangle, std::uint8_t* buffer, std::uint32_t stride) {
+    if (!decoder || !rectangle || !buffer) throw std::invalid_argument("PKImageDecode_Copy requires decoder, rectangle, and buffer");
+    std::int32_t rectCopy[4]{};
+    if (!GuestCopyIn_nid_no_patch(rectCopy, rectangle, sizeof(rectCopy))) {
+        throw std::invalid_argument("PKImageDecode_Copy requires a readable rectangle");
+    }
+    return JxrWmpDecodeCopy_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), rectCopy, buffer, stride);
+}
+
+std::int64_t APS5_VABI WmpDecodeGetFrameCountGuest(void* decoder, std::uint32_t* count) {
+    if (!decoder || !count) throw std::invalid_argument("PKImageDecode_GetFrameCount requires a decoder and an output");
+    GuestArena::HostWrite write(count, sizeof(*count));
+    if (!write.Open() || !GuestWritable_nid_no_patch(count, sizeof(*count))) {
+        throw std::invalid_argument("PKImageDecode_GetFrameCount requires a writable output");
+    }
+    std::uint32_t value = 0;
+    const auto err = JxrWmpDecodeGetFrameCount_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), &value);
+    if (err >= 0 && !GuestCopyOut_nid_no_patch(count, &value, sizeof(value))) {
+        throw std::invalid_argument("PKImageDecode_GetFrameCount failed to write output");
+    }
+    return err;
+}
+
+std::int64_t APS5_VABI WmpDecodeSelectFrameGuest(void* decoder, std::uint32_t frame) {
+    return JxrWmpDecodeSelectFrame_nid_no_patch(decoder, FindWmpDecoderPair(decoder, __func__), frame);
+}
+
+std::int64_t APS5_VABI WmpDecodeReleaseGuest(void** decoder) {
+    if (!decoder || !*decoder) throw std::invalid_argument("PKImageDecode_Release requires a decoder");
+    void* guest = *decoder;
+    void* pair = nullptr;
+    {
+        std::lock_guard lock(wmpDecoderMutex);
+        const auto it = wmpDecoders.find(guest);
+        if (it == wmpDecoders.end()) NotImplemented_nid_no_patch(__func__);
+        pair = it->second;
+        wmpDecoders.erase(it);
+    }
+    return JxrWmpDecodeRelease_nid_no_patch(decoder, pair);
+}
+
 } // namespace
 
 extern "C" {
@@ -291,6 +436,45 @@ std::int64_t APS5_VABI PKImageDecode_Create_nid_postfix(void** decoder) {
         PKImageDecode_Release_nid_postfix};
     if (!decoder) throw std::invalid_argument("PKImageDecode_Create requires an output");
     return JxrDecodeCreateGuest_nid_no_patch(decoder, &callbacks);
+}
+
+void* JxrWmpLookupNativeDecoder_nid_no_patch(void* guestDecoder) {
+    std::lock_guard lock(wmpDecoderMutex);
+    const auto it = wmpDecoders.find(guestDecoder);
+    return it == wmpDecoders.end() ? nullptr : JxrWmpDecodeNativeHandle_nid_no_patch(it->second);
+}
+
+std::int64_t APS5_VABI PKImageDecode_Create_WMP_nid_postfix(void** decoder) {
+    static const JxrDecodeCallbacks callbacks{
+        WmpDecodeInitializeGuest,
+        WmpDecodeGetPixelFormatGuest,
+        WmpDecodeGetSizeGuest,
+        WmpDecodeGetResolutionGuest,
+        WmpDecodeGetColorContextGuest,
+        WmpDecodeGetDescriptiveMetadataGuest,
+        WmpDecodeCopyGuest,
+        WmpDecodeGetFrameCountGuest,
+        WmpDecodeSelectFrameGuest,
+        WmpDecodeReleaseGuest};
+    if (!decoder) throw std::invalid_argument("PKImageDecode_Create_WMP requires an output");
+    GuestArena::HostWrite write(decoder, sizeof(*decoder));
+    if (!write.Open() || !GuestWritable_nid_no_patch(decoder, sizeof(*decoder))) {
+        throw std::invalid_argument("PKImageDecode_Create_WMP requires a writable output");
+    }
+    void* pair = nullptr;
+    void* guest = nullptr;
+    const auto result = JxrWmpDecodeCreate_nid_no_patch(&guest, &pair, &callbacks,
+                                                        reinterpret_cast<void*>(&WmpDecodeGetRawStreamGuest));
+    if (result < 0) return result;
+    if (!GuestCopyOut_nid_no_patch(decoder, &guest, sizeof(guest))) {
+        JxrWmpDecodeRelease_nid_no_patch(&guest, pair);
+        throw std::invalid_argument("PKImageDecode_Create_WMP failed to write output");
+    }
+    {
+        std::lock_guard lock(wmpDecoderMutex);
+        wmpDecoders.emplace(guest, pair);
+    }
+    return result;
 }
 
 }

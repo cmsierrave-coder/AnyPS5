@@ -1,11 +1,14 @@
 #include "prx/libcairo/include/ScaledFont.hpp"
+#include "prx/libcairo/include/GlyphDrawing.hpp"
 #include "prx/libc/include/General.hpp"
 
 #include <CairoBackend.h>
 
 #include <cerrno>
 #include <cstddef>
+#include <limits>
 #include <string>
+#include <vector>
 
 static_assert(sizeof(CairoMatrix) == sizeof(cairo_matrix_t));
 static_assert(offsetof(CairoMatrix, yx) == offsetof(cairo_matrix_t, yx));
@@ -89,6 +92,34 @@ void APS5_VABI cairo_scaled_font_text_extents(CairoScaledFont* font, const char*
     cairo_text_extents_t native{};
     aps5_cairo_scaled_font_text_extents(nativeFont, checkedUtf8, &native);
     CopyResult(extents, &native, sizeof(native), "cairo_scaled_font_text_extents: invalid output");
+}
+
+void APS5_VABI cairo_scaled_font_glyph_extents(CairoScaledFont* font, const CairoGlyph* glyphs, int numGlyphs,
+                                               CairoTextExtents* extents) {
+    auto* nativeFont = Backend(font);
+    if (!extents) return;
+    cairo_text_extents_t native{};
+    if (numGlyphs <= 0 || glyphs == nullptr) {
+        aps5_cairo_scaled_font_glyph_extents(nativeFont, nullptr, numGlyphs, &native);
+        CopyResult(extents, &native, sizeof(native), "cairo_scaled_font_glyph_extents: invalid output");
+        return;
+    }
+    std::vector<CairoGlyph> guestGlyphs(static_cast<std::size_t>(numGlyphs));
+    if (!GuestCopyIn_nid_no_patch(guestGlyphs.data(), glyphs, guestGlyphs.size() * sizeof(CairoGlyph))) {
+        NotImplemented_nid_no_patch(__func__);
+    }
+    if constexpr (sizeof(unsigned long) == sizeof(std::uint64_t)) {
+        aps5_cairo_scaled_font_glyph_extents(nativeFont, reinterpret_cast<const cairo_glyph_t*>(guestGlyphs.data()),
+                                             numGlyphs, &native);
+    } else {
+        std::vector<cairo_glyph_t> hostGlyphs(guestGlyphs.size());
+        for (std::size_t i = 0; i < guestGlyphs.size(); ++i) {
+            if (guestGlyphs[i].index > std::numeric_limits<unsigned long>::max()) NotImplemented_nid_no_patch(__func__);
+            hostGlyphs[i] = {static_cast<unsigned long>(guestGlyphs[i].index), guestGlyphs[i].x, guestGlyphs[i].y};
+        }
+        aps5_cairo_scaled_font_glyph_extents(nativeFont, hostGlyphs.data(), numGlyphs, &native);
+    }
+    CopyResult(extents, &native, sizeof(native), "cairo_scaled_font_glyph_extents: invalid output");
 }
 
 FreeType::GuestFaceRec* APS5_VABI cairo_ft_scaled_font_lock_face(CairoScaledFont* font) {

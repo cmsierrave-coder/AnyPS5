@@ -362,9 +362,22 @@ void APS5_VABI cairo_stroke_extents(CairoContext* context, double* x1, double* y
     WriteExtents(context, x1, y1, x2, y2, aps5_cairo_stroke_extents, __func__);
 }
 
+void APS5_VABI cairo_arc(CairoContext* context, double xc, double yc, double radius, double angle1, double angle2) {
+    aps5_cairo_arc(Backend(context), xc, yc, radius, angle1, angle2);
+}
+
+void APS5_VABI cairo_arc_negative(CairoContext* context, double xc, double yc, double radius, double angle1, double angle2) {
+    aps5_cairo_arc_negative(Backend(context), xc, yc, radius, angle1, angle2);
+}
+
 int APS5_VABI cairo_in_stroke(CairoContext* context, double x, double y) {
     if (!context) return 0;
     return aps5_cairo_in_stroke(Backend(context), x, y);
+}
+
+int APS5_VABI cairo_in_fill(CairoContext* context, double x, double y) {
+    if (!context) return 0;
+    return aps5_cairo_in_fill(Backend(context), x, y);
 }
 
 void APS5_VABI cairo_clip(CairoContext* context) {
@@ -381,6 +394,14 @@ void APS5_VABI cairo_push_group(CairoContext* context) {
 
 void APS5_VABI cairo_pop_group_to_source(CairoContext* context) {
     aps5_cairo_pop_group_to_source(Backend(context));
+}
+
+void APS5_VABI cairo_device_destroy(CairoDevice* device) {
+    if (device) aps5_cairo_device_destroy(reinterpret_cast<cairo_device_t*>(device));
+}
+
+void APS5_VABI cairo_set_scaled_font(CairoContext* context, const CairoScaledFont* scaledFont) {
+    aps5_cairo_set_scaled_font(Backend(context), const_cast<cairo_scaled_font_t*>(reinterpret_cast<const cairo_scaled_font_t*>(scaledFont)));
 }
 
 }

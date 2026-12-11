@@ -247,4 +247,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_jxr_decode_create PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJxr>")
     endif()
+
+    add_test_executable(guest_jxr_wmp_tests ${LIBS_INCLUDE_DIR}/tests/GuestJxrWmp.cpp)
+    target_include_directories(guest_jxr_wmp_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_jxr_wmp_tests PRIVATE libSceJxr libc libkernel)
+    configure_windows_unwind(guest_jxr_wmp_tests)
+    add_test(NAME guest_jxr_wmp COMMAND guest_jxr_wmp_tests)
+    set_tests_properties(guest_jxr_wmp PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_jxr_wmp PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJxr>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
 endif()

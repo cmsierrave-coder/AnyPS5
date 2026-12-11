@@ -313,4 +313,31 @@ if(BUILD_TESTING)
 endif()
 
 target_sources(libcairo PRIVATE src/FtFontOptions.cpp src/FtFontFace.cpp)
+if(BUILD_TESTING)
+    add_test_executable(guest_cairo_extensions_tests ${LIBS_INCLUDE_DIR}/tests/GuestCairoExtensions.cpp)
+    target_include_directories(guest_cairo_extensions_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_cairo_extensions_tests PRIVATE libcairo libc)
+    configure_windows_unwind(guest_cairo_extensions_tests)
+    add_test(NAME guest_cairo_extensions COMMAND guest_cairo_extensions_tests)
+    set_tests_properties(guest_cairo_extensions PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_cairo_extensions PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libcairo>")
+    endif()
+
+    add_test_executable(guest_cairo_scaled_font_extensions_tests
+        ${LIBS_INCLUDE_DIR}/tests/GuestCairoScaledFontExtensions.cpp
+        ScaledFont.cpp
+        Context.cpp
+        GlyphDrawing.cpp
+        Glyph.cpp
+        FontOptions.cpp
+        ContextFontOptions.cpp)
+    target_include_directories(guest_cairo_scaled_font_extensions_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_cairo_scaled_font_extensions_tests PRIVATE libc cairo_backend)
+    configure_windows_unwind(guest_cairo_scaled_font_extensions_tests)
+    add_test(NAME guest_cairo_scaled_font_extensions COMMAND guest_cairo_scaled_font_extensions_tests)
+    set_tests_properties(guest_cairo_scaled_font_extensions PROPERTIES TIMEOUT 20)
+endif()
+
 target_link_libraries(libcairo PRIVATE libfontconfig)

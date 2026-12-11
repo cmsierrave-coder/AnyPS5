@@ -7,6 +7,7 @@
 #include "DecodeCallbacks.h"
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 typedef char JxrEncodeStreamOffset[(offsetof(PKImageEncode, pStream) == 120) ? 1 : -1];
 typedef char JxrEncodeStartOffset[(offsetof(PKImageEncode, offStart) == 128) ? 1 : -1];
@@ -494,4 +495,438 @@ int64_t JxrDecodeRelease_nid_no_patch(void** decoder) {
     PKImageDecode* pID = (PKImageDecode*)*decoder;
     if (pID->fStreamOwner) ((JxrGuestClose)pID->pStream->Close)(&pID->pStream);
     return PKFree(decoder);
+}
+
+_Static_assert(sizeof(PKPixelFormatGUID) == 16, "pixel format guid size");
+_Static_assert(sizeof(PKRect) == 16, "pixel rect size");
+_Static_assert(sizeof(CWMIStrCodecParam) == 32880, "WMP codec param size");
+
+int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourceGuid, uint32_t index, const void** targetGuid) {
+    return PKFormatConverter_EnumConversions((const PKPixelFormatGUID*)sourceGuid, index,
+                                             (const PKPixelFormatGUID**)targetGuid);
+}
+
+void JxrDecodeGuestSetStreamOwner_nid_no_patch(void* decoder, int32_t owner) {
+    ((PKImageDecode*)decoder)->fStreamOwner = owner;
+}
+
+typedef struct JxrNativeStreamProxy {
+    struct WMPStream native;
+    struct WMPStream* guest;
+} JxrNativeStreamProxy;
+
+static ERR JxrProxyStreamRead(struct WMPStream* stream, void* pv, size_t cb) {
+    JxrNativeStreamProxy* proxy = (JxrNativeStreamProxy*)stream;
+    if (!proxy->guest || !proxy->guest->Read) return WMP_errAbstractMethod;
+    typedef int64_t (APS5_VABI *Fn)(struct WMPStream*, void*, size_t);
+    return (ERR)((Fn)proxy->guest->Read)(proxy->guest, pv, cb);
+}
+
+static ERR JxrProxyStreamWrite(struct WMPStream* stream, const void* pv, size_t cb) {
+    JxrNativeStreamProxy* proxy = (JxrNativeStreamProxy*)stream;
+    if (!proxy->guest || !proxy->guest->Write) return WMP_errAbstractMethod;
+    typedef int64_t (APS5_VABI *Fn)(struct WMPStream*, const void*, size_t);
+    return (ERR)((Fn)proxy->guest->Write)(proxy->guest, pv, cb);
+}
+
+static ERR JxrProxyStreamSetPos(struct WMPStream* stream, size_t offPos) {
+    JxrNativeStreamProxy* proxy = (JxrNativeStreamProxy*)stream;
+    if (!proxy->guest || !proxy->guest->SetPos) return WMP_errAbstractMethod;
+    typedef int64_t (APS5_VABI *Fn)(struct WMPStream*, size_t);
+    return (ERR)((Fn)proxy->guest->SetPos)(proxy->guest, offPos);
+}
+
+static ERR JxrProxyStreamGetPos(struct WMPStream* stream, size_t* poffPos) {
+    JxrNativeStreamProxy* proxy = (JxrNativeStreamProxy*)stream;
+    if (!proxy->guest || !proxy->guest->GetPos) return WMP_errAbstractMethod;
+    typedef int64_t (APS5_VABI *Fn)(struct WMPStream*, size_t*);
+    return (ERR)((Fn)proxy->guest->GetPos)(proxy->guest, poffPos);
+}
+
+static Bool JxrProxyStreamEOS(struct WMPStream* stream) {
+    JxrNativeStreamProxy* proxy = (JxrNativeStreamProxy*)stream;
+    if (!proxy->guest || !proxy->guest->EOS) return FALSE;
+    typedef int32_t (APS5_VABI *Fn)(struct WMPStream*);
+    return (Bool)((Fn)proxy->guest->EOS)(proxy->guest);
+}
+
+static ERR JxrProxyStreamClose(struct WMPStream** ppStream) {
+    if (!ppStream || !*ppStream) return WMP_errSuccess;
+    JxrNativeStreamProxy* proxy = (JxrNativeStreamProxy*)*ppStream;
+    ERR result = WMP_errSuccess;
+    if (proxy->guest && proxy->guest->Close) {
+        result = ((JxrGuestClose)proxy->guest->Close)(&proxy->guest);
+    }
+    *ppStream = NULL;
+    return result;
+}
+
+static void InitStreamProxy(JxrNativeStreamProxy* proxy, void* guestStream) {
+    memset(proxy, 0, sizeof(*proxy));
+    proxy->guest = (struct WMPStream*)guestStream;
+    proxy->native.Read = JxrProxyStreamRead;
+    proxy->native.Write = JxrProxyStreamWrite;
+    proxy->native.SetPos = JxrProxyStreamSetPos;
+    proxy->native.GetPos = JxrProxyStreamGetPos;
+    proxy->native.EOS = JxrProxyStreamEOS;
+    proxy->native.Close = JxrProxyStreamClose;
+}
+
+typedef struct JxrWmpNativeDecoder {
+    PKImageDecode* native;
+    JxrNativeStreamProxy proxy;
+} JxrWmpNativeDecoder;
+
+typedef struct JxrWmpNativeEncoder {
+    PKImageEncode* native;
+    JxrNativeStreamProxy proxy;
+    JxrNativeStreamProxy tempProxy;
+} JxrWmpNativeEncoder;
+
+static void SyncDecoderGuestToNative(PKImageDecode* native, const PKImageDecode* guest, int syncAllWmp) {
+    native->fStreamOwner = guest->fStreamOwner;
+    if (!syncAllWmp) return;
+    native->WMP.wmiI.cROILeftX = guest->WMP.wmiI.cROILeftX;
+    native->WMP.wmiI.cROITopY = guest->WMP.wmiI.cROITopY;
+    native->WMP.wmiI.cROIWidth = guest->WMP.wmiI.cROIWidth;
+    native->WMP.wmiI.cROIHeight = guest->WMP.wmiI.cROIHeight;
+    native->WMP.wmiI.oOrientation = guest->WMP.wmiI.oOrientation;
+    native->WMP.wmiSCP.bfBitstreamFormat = guest->WMP.wmiSCP.bfBitstreamFormat;
+    native->WMP.wmiSCP.uAlphaMode = guest->WMP.wmiSCP.uAlphaMode;
+    native->WMP.wmiSCP.sbSubband = guest->WMP.wmiSCP.sbSubband;
+    const size_t overlapOffset = offsetof(PKImageDecode, WMP.bHasAlpha) +
+                                 offsetof(JxrGuestDecoderTailLayout, ignoreOverlap);
+    memcpy(&native->WMP.bIgnoreOverlap, (const uint8_t*)guest + overlapOffset, sizeof(native->WMP.bIgnoreOverlap));
+}
+
+static void SyncDecoderNativeToGuest(PKImageDecode* guest, const PKImageDecode* native, void* guestStream) {
+    guest->pStream = (struct WMPStream*)guestStream;
+    guest->fStreamOwner = native->fStreamOwner;
+    guest->offStart = native->offStart;
+    guest->guidPixFormat = native->guidPixFormat;
+    guest->uWidth = native->uWidth;
+    guest->uHeight = native->uHeight;
+    guest->idxCurrentLine = native->idxCurrentLine;
+    guest->fResX = native->fResX;
+    guest->fResY = native->fResY;
+    guest->cFrame = native->cFrame;
+    guest->WMP.wmiI = native->WMP.wmiI;
+    guest->WMP.wmiSCP = native->WMP.wmiSCP;
+    guest->WMP.wmiSCP.pWStream = (struct WMPStream*)guestStream;
+    guest->WMP.wmiDEMisc = native->WMP.wmiDEMisc;
+    JxrGuestDecoderTailLayout tail;
+    tail.hasAlpha = native->WMP.bHasAlpha;
+    tail.imageOffset = native->WMP.nOffImage;
+    tail.imageByteCount = native->WMP.nCbImage;
+    tail.alphaOffset = native->WMP.nOffAlpha;
+    tail.alphaByteCount = native->WMP.nCbAlpha;
+    tail.ignoreOverlap = native->WMP.bIgnoreOverlap;
+    tail.decoderCurrMBRow = (uint64_t)native->WMP.DecoderCurrMBRow;
+    memcpy((uint8_t*)guest + offsetof(PKImageDecode, WMP.bHasAlpha), &tail, sizeof(tail));
+}
+
+int64_t JxrWmpDecodeCreate_nid_no_patch(void** guestOut, void** nativeOut, const JxrDecodeCallbacks* callbacks, void* getRawStream) {
+    const ERR err = PKImageDecode_Create_WMP((PKImageDecode**)nativeOut);
+    if (Failed(err)) return err;
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)calloc(1, sizeof(JxrWmpNativeDecoder));
+    if (!pair) {
+        PKImageDecode* tmp = (PKImageDecode*)*nativeOut;
+        tmp->Release(&tmp);
+        *nativeOut = NULL;
+        return WMP_errOutOfMemory;
+    }
+    pair->native = (PKImageDecode*)*nativeOut;
+    const ERR guestErr = JxrDecodeCreateGuest_nid_no_patch(guestOut, callbacks);
+    if (Failed(guestErr)) {
+        pair->native->Release(&pair->native);
+        free(pair);
+        *nativeOut = NULL;
+        return guestErr;
+    }
+    ((PKImageDecode*)*guestOut)->GetRawStream = (ERR (*)(PKImageDecode*, struct WMPStream**))getRawStream;
+    *nativeOut = pair;
+    return WMP_errSuccess;
+}
+
+int64_t JxrWmpDecodeInitialize_nid_no_patch(void* guest, void* pairPtr, void* guestStream) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    InitStreamProxy(&pair->proxy, guestStream);
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 0);
+    const ERR err = pair->native->Initialize(pair->native, &pair->proxy.native);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeGetPixelFormat_nid_no_patch(void* guest, void* pairPtr, void* format) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->GetPixelFormat(pair->native, (PKPixelFormatGUID*)format);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeGetSize_nid_no_patch(void* guest, void* pairPtr, int32_t* width, int32_t* height) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->GetSize(pair->native, (I32*)width, (I32*)height);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeGetResolution_nid_no_patch(void* guest, void* pairPtr, float* x, float* y) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->GetResolution(pair->native, x, y);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeGetColorContext_nid_no_patch(void* guest, void* pairPtr, uint8_t* buffer, uint32_t* size) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->GetColorContext(pair->native, buffer, size);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeGetDescriptiveMetadata_nid_no_patch(void* guest, void* pairPtr, void* metadata) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->GetDescriptiveMetadata(pair->native, (DESCRIPTIVEMETADATA*)metadata);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeGetRawStream_nid_no_patch(void* guest, void* pairPtr, void** streamOut) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    struct WMPStream* nativeStream = NULL;
+    const ERR err = pair->native->GetRawStream(pair->native, &nativeStream);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    if (err >= 0) *streamOut = pair->proxy.guest;
+    return err;
+}
+
+int64_t JxrWmpDecodeCopy_nid_no_patch(void* guest, void* pairPtr, const void* rect, uint8_t* buffer, uint32_t stride) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->Copy(pair->native, (const PKRect*)rect, buffer, stride);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeGetFrameCount_nid_no_patch(void* guest, void* pairPtr, uint32_t* count) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->GetFrameCount(pair->native, count);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeSelectFrame_nid_no_patch(void* guest, void* pairPtr, uint32_t frame) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    SyncDecoderGuestToNative(pair->native, (const PKImageDecode*)guest, 1);
+    const ERR err = pair->native->SelectFrame(pair->native, frame);
+    SyncDecoderNativeToGuest((PKImageDecode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpDecodeRelease_nid_no_patch(void** guestPtr, void* pairPtr) {
+    JxrWmpNativeDecoder* pair = (JxrWmpNativeDecoder*)pairPtr;
+    PKImageDecode* guest = (PKImageDecode*)*guestPtr;
+    SyncDecoderGuestToNative(pair->native, guest, 0);
+    const ERR err = pair->native->Release(&pair->native);
+    free(pair);
+    PKFree(guestPtr);
+    return err;
+}
+
+void* JxrWmpDecodeNativeHandle_nid_no_patch(void* pairPtr) {
+    return pairPtr ? ((JxrWmpNativeDecoder*)pairPtr)->native : NULL;
+}
+
+static void SyncEncoderGuestToNative(PKImageEncode* native, const PKImageEncode* guest) {
+    native->guidPixFormat = guest->guidPixFormat;
+    native->uWidth = guest->uWidth;
+    native->uHeight = guest->uHeight;
+    native->idxCurrentLine = guest->idxCurrentLine;
+    native->fResX = guest->fResX;
+    native->fResY = guest->fResY;
+    native->cFrame = guest->cFrame;
+    native->fHeaderDone = guest->fHeaderDone;
+    native->bWMP = guest->bWMP;
+    native->pbColorContext = guest->pbColorContext;
+    native->cbColorContext = guest->cbColorContext;
+    native->pbEXIFMetadata = guest->pbEXIFMetadata;
+    native->cbEXIFMetadataByteCount = guest->cbEXIFMetadataByteCount;
+    native->pbGPSInfoMetadata = guest->pbGPSInfoMetadata;
+    native->cbGPSInfoMetadataByteCount = guest->cbGPSInfoMetadataByteCount;
+    native->pbIPTCNAAMetadata = guest->pbIPTCNAAMetadata;
+    native->cbIPTCNAAMetadataByteCount = guest->cbIPTCNAAMetadataByteCount;
+    native->pbXMPMetadata = guest->pbXMPMetadata;
+    native->cbXMPMetadataByteCount = guest->cbXMPMetadataByteCount;
+    native->pbPhotoshopMetadata = guest->pbPhotoshopMetadata;
+    native->cbPhotoshopMetadataByteCount = guest->cbPhotoshopMetadataByteCount;
+}
+
+static void SyncEncoderNativeToGuest(PKImageEncode* guest, const PKImageEncode* native, void* guestStream) {
+    guest->pStream = (struct WMPStream*)guestStream;
+    guest->offStart = native->offStart;
+    guest->guidPixFormat = native->guidPixFormat;
+    guest->uWidth = native->uWidth;
+    guest->uHeight = native->uHeight;
+    guest->idxCurrentLine = native->idxCurrentLine;
+    guest->fResX = native->fResX;
+    guest->fResY = native->fResY;
+    guest->cFrame = native->cFrame;
+    guest->fHeaderDone = native->fHeaderDone;
+    guest->offPixel = native->offPixel;
+    guest->cbPixel = native->cbPixel;
+    guest->pbColorContext = native->pbColorContext;
+    guest->cbColorContext = native->cbColorContext;
+    guest->bWMP = native->bWMP;
+}
+
+int64_t JxrWmpEncodeCreate_nid_no_patch(void** pairOut) {
+    PKImageEncode* native = NULL;
+    const ERR err = PKImageEncode_Create_WMP(&native);
+    if (Failed(err)) return err;
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)calloc(1, sizeof(JxrWmpNativeEncoder));
+    if (!pair) {
+        PKFree((void**)&native);
+        return WMP_errOutOfMemory;
+    }
+    pair->native = native;
+    *pairOut = pair;
+    return WMP_errSuccess;
+}
+
+size_t JxrWmpEncodeParamSize_nid_no_patch(void) {
+    return sizeof(CWMIStrCodecParam);
+}
+
+int64_t JxrWmpEncodeInitialize_nid_no_patch(void* guest, void* pairPtr, void* guestStream, void* param, size_t paramSize) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    InitStreamProxy(&pair->proxy, guestStream);
+    const ERR err = pair->native->Initialize(pair->native, &pair->proxy.native, param, paramSize);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeTerminate_nid_no_patch(void* guest, void* pairPtr) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    SyncEncoderGuestToNative(pair->native, (const PKImageEncode*)guest);
+    const ERR err = pair->native->Terminate(pair->native);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeSetPixelFormat_nid_no_patch(void* guest, void* pairPtr, const void* format) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    const ERR err = pair->native->SetPixelFormat(pair->native, *(const PKPixelFormatGUID*)format);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeSetSize_nid_no_patch(void* guest, void* pairPtr, int32_t width, int32_t height) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    const ERR err = pair->native->SetSize(pair->native, width, height);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeSetResolution_nid_no_patch(void* guest, void* pairPtr, float x, float y) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    const ERR err = pair->native->SetResolution(pair->native, x, y);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeSetColorContext_nid_no_patch(void* guest, void* pairPtr, const uint8_t* context, uint32_t size) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    const ERR err = pair->native->SetColorContext(pair->native, context, size);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeSetDescriptiveMetadata_nid_no_patch(void* guest, void* pairPtr, const void* metadata) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    const ERR err = pair->native->SetDescriptiveMetadata(pair->native, (const DESCRIPTIVEMETADATA*)metadata);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeWritePixels_nid_no_patch(void* guest, void* pairPtr, uint32_t lines, uint8_t* pixels, uint32_t stride) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    SyncEncoderGuestToNative(pair->native, (const PKImageEncode*)guest);
+    const ERR err = pair->native->WritePixels(pair->native, lines, pixels, stride);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeWritePixelsBandedBegin_nid_no_patch(void* guest, void* pairPtr, void* tempStream) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    SyncEncoderGuestToNative(pair->native, (const PKImageEncode*)guest);
+    struct WMPStream* nativeTemp = NULL;
+    if (tempStream) {
+        InitStreamProxy(&pair->tempProxy, tempStream);
+        nativeTemp = &pair->tempProxy.native;
+    }
+    const ERR err = pair->native->WritePixelsBandedBegin(pair->native, nativeTemp);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeWritePixelsBanded_nid_no_patch(void* guest, void* pairPtr, uint32_t lines, uint8_t* pixels, uint32_t stride, int32_t lastCall) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    SyncEncoderGuestToNative(pair->native, (const PKImageEncode*)guest);
+    const ERR err = pair->native->WritePixelsBanded(pair->native, lines, pixels, stride, lastCall);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeWritePixelsBandedEnd_nid_no_patch(void* guest, void* pairPtr) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    SyncEncoderGuestToNative(pair->native, (const PKImageEncode*)guest);
+    const ERR err = pair->native->WritePixelsBandedEnd(pair->native);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeTranscode_nid_no_patch(void* guest, void* pairPtr, void* nativeDecoder, void* param) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    SyncEncoderGuestToNative(pair->native, (const PKImageEncode*)guest);
+    const ERR err = pair->native->Transcode(pair->native, (PKImageDecode*)nativeDecoder, (CWMTranscodingParam*)param);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeCreateNewFrame_nid_no_patch(void* guest, void* pairPtr, void* param, size_t paramSize) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    SyncEncoderGuestToNative(pair->native, (const PKImageEncode*)guest);
+    const ERR err = pair->native->CreateNewFrame(pair->native, param, paramSize);
+    SyncEncoderNativeToGuest((PKImageEncode*)guest, pair->native, pair->proxy.guest);
+    return err;
+}
+
+int64_t JxrWmpEncodeRelease_nid_no_patch(void* guest, void* pairPtr) {
+    JxrWmpNativeEncoder* pair = (JxrWmpNativeEncoder*)pairPtr;
+    PKImageEncode* guestEncode = (PKImageEncode*)guest;
+    SyncEncoderGuestToNative(pair->native, guestEncode);
+    const ERR err = pair->native->Release(&pair->native);
+    guestEncode->pStream = NULL;
+    guestEncode->pbColorContext = NULL;
+    guestEncode->cbColorContext = 0;
+    guestEncode->pbEXIFMetadata = NULL;
+    guestEncode->cbEXIFMetadataByteCount = 0;
+    guestEncode->pbGPSInfoMetadata = NULL;
+    guestEncode->cbGPSInfoMetadataByteCount = 0;
+    guestEncode->pbIPTCNAAMetadata = NULL;
+    guestEncode->cbIPTCNAAMetadataByteCount = 0;
+    guestEncode->pbXMPMetadata = NULL;
+    guestEncode->cbXMPMetadataByteCount = 0;
+    guestEncode->pbPhotoshopMetadata = NULL;
+    guestEncode->cbPhotoshopMetadataByteCount = 0;
+    free(pair);
+    return err;
 }

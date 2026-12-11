@@ -4,14 +4,17 @@
 #include FT_SYNTHESIS_H
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include FT_GASP_H
 #include FT_CID_H
+#include FT_MODULE_H
 #include FT_SIZES_H
 
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -144,6 +147,45 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
     const FT_Error error = FT_Done_FreeType(library ? library->host : nullptr);
     if (error == 0) delete library;
     return error;
+}
+
+int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
+    if (!memory || !alibrary) return FT_Err_Invalid_Argument;
+    GuestMemoryRec guestMemory{};
+    if (!GuestCopyIn_nid_no_patch(&guestMemory, memory, sizeof(guestMemory))) return FT_Err_Invalid_Argument;
+    if (!guestMemory.alloc || !guestMemory.free || !guestMemory.realloc) return FT_Err_Invalid_Argument;
+    GuestArena::HostWrite write(alibrary, sizeof(*alibrary));
+    if (!write.Open() || !GuestWritable_nid_no_patch(alibrary, sizeof(*alibrary))) return FT_Err_Invalid_Argument;
+
+    auto* nativeMemory = static_cast<FT_Memory>(std::malloc(sizeof(FT_MemoryRec_)));
+    if (!nativeMemory) return FT_Err_Out_Of_Memory;
+    nativeMemory->user = memory;
+    nativeMemory->alloc = [](FT_Memory mem, long size) -> void* {
+        auto* guest = static_cast<GuestMemoryRec*>(mem->user);
+        return guest->alloc(guest, static_cast<std::int64_t>(size));
+    };
+    nativeMemory->free = [](FT_Memory mem, void* block) {
+        auto* guest = static_cast<GuestMemoryRec*>(mem->user);
+        guest->free(guest, block);
+    };
+    nativeMemory->realloc = [](FT_Memory mem, long curSize, long newSize, void* block) -> void* {
+        auto* guest = static_cast<GuestMemoryRec*>(mem->user);
+        return guest->realloc(guest, static_cast<std::int64_t>(curSize), static_cast<std::int64_t>(newSize), block);
+    };
+
+    auto library = std::make_unique<GuestLibrary>();
+    const FT_Error error = FT_New_Library(nativeMemory, &library->host);
+    if (error != 0) {
+        std::free(nativeMemory);
+        return error;
+    }
+    GuestLibrary* result = library.get();
+    if (!CopyGuestOut(alibrary, &result, sizeof(result))) {
+        FT_Done_FreeType(library->host);
+        return FT_Err_Invalid_Argument;
+    }
+    library.release();
+    return 0;
 }
 
 int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strikeIndex) {
