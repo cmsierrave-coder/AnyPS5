@@ -144,10 +144,31 @@ int APS5_VABI sceOpusSilkEncCtl(OpusSilkEncoder* state, int request, ...) {
     if (!hasStateMarker(state)) return encoderError(codes.destroyStateErrorOffset);
     if (!knownRequest(request)) return encoderError(requestErrorOffset);
     bool handled = false;
+#ifdef _WIN32
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, request);
+    const int result = library.Ctl(
+        state,
+        request,
+        [&] { return __builtin_va_arg(args, opus_int32); },
+        [&] { return __builtin_va_arg(args, opus_int32*); },
+        [&] { return __builtin_va_arg(args, opus_uint32*); },
+        requestErrorOffset,
+        handled);
+    __builtin_sysv_va_end(args);
+#else
     std::va_list args;
     va_start(args, request);
-    const int result = library.Ctl(state, request, args, requestErrorOffset, handled);
+    const int result = library.Ctl(
+        state,
+        request,
+        [&] { return va_arg(args, opus_int32); },
+        [&] { return va_arg(args, opus_int32*); },
+        [&] { return va_arg(args, opus_uint32*); },
+        requestErrorOffset,
+        handled);
     va_end(args);
+#endif
     if (!handled) NotImplemented_nid_no_patch(__func__);
     return result;
 }

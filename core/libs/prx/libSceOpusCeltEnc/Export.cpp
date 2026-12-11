@@ -208,10 +208,31 @@ int APS5_VABI sceOpusCeltEncCtl(OpusCeltEncoder* state, int request, ...) {
     if (!hasStateMarker(state, codes.stateMagicOffset)) return encoderError(codes.destroyStateErrorOffset);
     if (outsideRequests(request) && request != requestMinusOne && request != requestMinusTwo) return encoderError(requestErrorOffset);
     bool handled = false;
+#ifdef _WIN32
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, request);
+    const int result = library.Ctl(
+        state,
+        request,
+        [&] { return __builtin_va_arg(args, opus_int32); },
+        [&] { return __builtin_va_arg(args, opus_int32*); },
+        [&] { return __builtin_va_arg(args, opus_uint32*); },
+        requestErrorOffset,
+        handled);
+    __builtin_sysv_va_end(args);
+#else
     std::va_list args;
     va_start(args, request);
-    const int result = library.Ctl(state, request, args, requestErrorOffset, handled);
+    const int result = library.Ctl(
+        state,
+        request,
+        [&] { return va_arg(args, opus_int32); },
+        [&] { return va_arg(args, opus_int32*); },
+        [&] { return va_arg(args, opus_uint32*); },
+        requestErrorOffset,
+        handled);
     va_end(args);
+#endif
     if (!handled) NotImplemented_nid_no_patch(__func__);
     return result;
 }
@@ -263,16 +284,33 @@ int APS5_VABI sceOpusCeltMultistreamEncCtl(OpusCeltMultistreamEncoder* state, in
     const auto found = g_multistreamEncoders.find(id);
     if (found == g_multistreamEncoders.end()) throw std::runtime_error("OpusCeltEnc: multistream state does not reference a live encoder");
     bool handled = false;
+#ifdef _WIN32
+    __builtin_sysv_va_list args;
+    __builtin_sysv_va_start(args, request);
+    const int result = library.ApplyGenericCtl(
+        found->second->codec.get(),
+        [](OpusMSEncoder* enc, int req, auto... params) { return opus_multistream_encoder_ctl(enc, req, params...); },
+        request,
+        [&] { return __builtin_va_arg(args, opus_int32); },
+        [&] { return __builtin_va_arg(args, opus_int32*); },
+        [&] { return __builtin_va_arg(args, opus_uint32*); },
+        requestErrorOffset,
+        handled);
+    __builtin_sysv_va_end(args);
+#else
     std::va_list args;
     va_start(args, request);
     const int result = library.ApplyGenericCtl(
         found->second->codec.get(),
         [](OpusMSEncoder* enc, int req, auto... params) { return opus_multistream_encoder_ctl(enc, req, params...); },
         request,
-        args,
+        [&] { return va_arg(args, opus_int32); },
+        [&] { return va_arg(args, opus_int32*); },
+        [&] { return va_arg(args, opus_uint32*); },
         requestErrorOffset,
         handled);
     va_end(args);
+#endif
     if (!handled) NotImplemented_nid_no_patch(__func__);
     return result;
 }

@@ -146,17 +146,26 @@ public:
         return contexts.contains(contextId);
     }
 
-    int Ctl(void* state, int request, std::va_list args, std::uint32_t requestErrorOffset, bool& handled) {
+    template <typename ReadInt, typename ReadIntPtr, typename ReadUintPtr>
+    int Ctl(void* state, int request, ReadInt&& readInt, ReadIntPtr&& readIntPtr, ReadUintPtr&& readUintPtr, std::uint32_t requestErrorOffset, bool& handled) {
         handled = true;
         std::lock_guard lock(mutex);
         const auto found = encoders.find(stateWord(state, codes.stateInstanceOffset));
         if (found == encoders.end()) fail("state does not reference a live encoder");
         OpusEncoder* codec = found->second->codec.get();
-        return ApplyCtl(codec, request, args, requestErrorOffset, handled);
+        return ApplyGenericCtl(
+            codec,
+            [](OpusEncoder* enc, int req, auto... params) { return opus_encoder_ctl(enc, req, params...); },
+            request,
+            readInt,
+            readIntPtr,
+            readUintPtr,
+            requestErrorOffset,
+            handled);
     }
 
-    template <typename Codec, typename CtlFn>
-    int ApplyGenericCtl(Codec* codec, CtlFn ctlFn, int request, std::va_list args, std::uint32_t requestErrorOffset, bool& handled) const {
+    template <typename Codec, typename CtlFn, typename ReadInt, typename ReadIntPtr, typename ReadUintPtr>
+    int ApplyGenericCtl(Codec* codec, CtlFn ctlFn, int request, ReadInt&& readInt, ReadIntPtr&& readIntPtr, ReadUintPtr&& readUintPtr, std::uint32_t requestErrorOffset, bool& handled) const {
         handled = true;
         switch (request) {
         case OPUS_SET_APPLICATION_REQUEST:
@@ -175,7 +184,7 @@ public:
         case OPUS_SET_EXPERT_FRAME_DURATION_REQUEST:
         case OPUS_SET_PREDICTION_DISABLED_REQUEST:
         case OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST: {
-            const opus_int32 value = va_arg(args, opus_int32);
+            const opus_int32 value = readInt();
             const int status = ctlFn(codec, request, value);
             if (status == OPUS_OK) return 0;
             if (status == OPUS_BAD_ARG || status == OPUS_UNIMPLEMENTED) return error(requestErrorOffset);
@@ -199,7 +208,7 @@ public:
         case OPUS_GET_EXPERT_FRAME_DURATION_REQUEST:
         case OPUS_GET_PREDICTION_DISABLED_REQUEST:
         case OPUS_GET_PHASE_INVERSION_DISABLED_REQUEST: {
-            auto* out = va_arg(args, opus_int32*);
+            opus_int32* out = readIntPtr();
             if (out == nullptr) return error(codes.nullErrorOffset);
             opus_int32 value = 0;
             const int status = ctlFn(codec, request, &value);
@@ -212,7 +221,7 @@ public:
             return 0;
         }
         case OPUS_GET_FINAL_RANGE_REQUEST: {
-            auto* out = va_arg(args, opus_uint32*);
+            opus_uint32* out = readUintPtr();
             if (out == nullptr) return error(codes.nullErrorOffset);
             opus_uint32 value = 0;
             const int status = ctlFn(codec, request, &value);
@@ -235,15 +244,6 @@ public:
     }
 
 private:
-    int ApplyCtl(OpusEncoder* codec, int request, std::va_list args, std::uint32_t requestErrorOffset, bool& handled) const {
-        return ApplyGenericCtl(
-            codec,
-            [](OpusEncoder* enc, int req, auto... params) { return opus_encoder_ctl(enc, req, params...); },
-            request,
-            args,
-            requestErrorOffset,
-            handled);
-    }
     struct Encoder {
         std::uint32_t context;
         int channels;

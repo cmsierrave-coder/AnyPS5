@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
 
     AudiodecParamMp3 mp3Param{};
     mp3Param.ui_size = sizeof(mp3Param);
-    mp3Param.i_bw_pcm = 16;
+    mp3Param.i_bw_pcm = 1;
     AudiodecMp3Info mp3Info{};
     mp3Info.ui_size = sizeof(mp3Info);
     AudiodecCtrl mp3Ctrl{};
@@ -272,7 +272,7 @@ int main(int argc, char** argv) {
 
     AudiodecParamM4aac aacParam{};
     aacParam.ui_size = sizeof(aacParam);
-    aacParam.i_bw_pcm = 16;
+    aacParam.i_bw_pcm = 1;
     aacParam.ui_config_number = 1;
     aacParam.ui_sampling_freq_index = 3;
     aacParam.ui_max_channels = 2;
