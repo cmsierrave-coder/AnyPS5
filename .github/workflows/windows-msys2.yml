@@ -164,11 +164,32 @@ jobs:
         with:
           path: build/externals
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
-      - shell: bash
+      - name: Compare padding options against baseline
+        shell: bash
         run: |
-          python -c "import json; print(*[e['command'] for e in json.load(open('build/compile_commands.json')) if e['file'].endswith('Sha1.cpp') and 'guest_kernel' in e['command']],sep=chr(10))"
-          grep -c 'kind: "try_compile' build/CMakeFiles/CMakeConfigureLog.yaml
-          python tools/configure_seed.py build/CMakeCache.txt --stdout | sha256sum
+          cp build/compile_commands.json before.json
+          git fetch --depth=1 https://github.com/cmsierrave-coder/AnyPS5.git 14ee54995b9988bfb3dd472076391ef7e26e3457
+          git restore --source FETCH_HEAD -- CMakeLists.txt
+          cmake -S . -B build
+          python - <<'PY'
+          import collections,json
+          flag="-fzero-init-padding-bits=all"
+          def load(path):
+              rows=json.load(open(path,encoding="utf8"))
+              print(path,len(rows),sorted(collections.Counter(r["command"].count(flag) for r in rows).items()))
+              return {r["output"]:r for r in rows}
+          old=load("before.json")
+          new=load("build/compile_commands.json")
+          assert old.keys()==new.keys()
+          print("changed",sum(old[k]!=new[k] for k in old))
+          print("bytes removed",sum(len(old[k]["command"])-len(new[k]["command"]) for k in old))
+          assert any(r["command"].count(flag)>1 for r in old.values())
+          for k,r in old.items():
+              c=r["command"]
+              for _ in range(c.count(flag)-1):
+                  c=c.replace(flag+" ","",1)
+              assert dict(r,command=c)==new[k],(r,new[k])
+          PY
       - name: Check that every test executable is registered with ctest
         shell: cmd
         run: python tools/check_test_registration.py build
