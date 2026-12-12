@@ -83,8 +83,33 @@ jobs:
         with:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-msys2-${{ steps.submodules.outputs.ffmpeg }}
+      - id: seed-inputs
+        name: Identify the MSYS2 packages and configure inputs
+        shell: msys2 {0}
+        run: |
+          set -eo pipefail
+          packages=$(pacman -Q | sha256sum | cut -d' ' -f1)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+      - id: seed-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/configure-seed.cmake
+          key: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
       - shell: cmd
-        run: cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+        env:
+          SEED_HIT: ${{ steps.seed-cache.outputs.cache-hit }}
+        run: |
+          if "%SEED_HIT%"=="true" set CONFIGURE=-C "%RUNNER_TEMP%\configure-seed.cmake" %CONFIGURE%
+          cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+      - if: steps.seed-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: python tools/configure_seed.py build/CMakeCache.txt "%RUNNER_TEMP%\configure-seed.cmake"
+      - if: steps.seed-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/configure-seed.cmake
+          key: ${{ steps.seed-cache.outputs.cache-primary-key }}
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
