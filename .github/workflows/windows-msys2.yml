@@ -131,26 +131,44 @@ jobs:
         with:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-msys2-${{ steps.submodules.outputs.ffmpeg }}
+      - id: seed-inputs
+        name: Identify the MSYS2 packages and configure inputs
+        shell: msys2 {0}
+        run: |
+          set -eo pipefail
+          packages=$(pacman -Q | sha256sum | cut -d' ' -f1)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+      - id: seed-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/configure-seed.cmake
+          key: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
       - shell: cmd
+        env:
+          SEED_HIT: ${{ steps.seed-cache.outputs.cache-hit }}
         run: |
-          cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON || exit /b 1
-          python tools/configure_seed.py build/CMakeCache.txt seed.cmake || exit /b 1
-          cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON || exit /b 1
-          cmake -C seed.cmake -S . -B seeded %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON || exit /b 1
-          python tools/configure_seed.py seeded/CMakeCache.txt seed2.cmake || exit /b 1
-          git diff --no-index seed.cmake seed2.cmake
-          exit /b 0
-      - shell: bash
-        run: |
-          for dir in build seeded; do grep -c 'kind: "try_compile' "$dir/CMakeFiles/CMakeConfigureLog.yaml" || true; done
-          grep 'nid/src/Sha1.cpp' build/compile_commands.json | grep command
-
+          if "%SEED_HIT%"=="true" set CONFIGURE=-C "%RUNNER_TEMP%\configure-seed.cmake" %CONFIGURE%
+          cmake -S . -B build %CONFIGURE% -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+      - if: steps.seed-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: python tools/configure_seed.py build/CMakeCache.txt "%RUNNER_TEMP%\configure-seed.cmake"
+      - if: steps.seed-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/configure-seed.cmake
+          key: ${{ steps.seed-cache.outputs.cache-primary-key }}
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: build/externals
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
+      - shell: bash
+        run: |
+          python -c "import json; print(*[e['command'] for e in json.load(open('build/compile_commands.json')) if e['file'].endswith('Sha1.cpp') and 'guest_kernel' in e['command']],sep=chr(10))"
+          grep -c 'kind: "try_compile' build/CMakeFiles/CMakeConfigureLog.yaml
+          python tools/configure_seed.py build/CMakeCache.txt --stdout | sha256sum
       - name: Check that every test executable is registered with ctest
         shell: cmd
         run: python tools/check_test_registration.py build
