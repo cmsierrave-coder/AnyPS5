@@ -1,0 +1,69 @@
+version: 2.1
+jobs:
+  relinker-batches:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    steps:
+      - checkout
+      - run:
+          name: Prepare isolated compiler cache
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends g++ cmake ninja-build ccache time
+            cmake --version
+            ninja --version
+            g++ --version
+            ld --version
+            ccache --version
+            lscpu | head -25
+            cat /sys/fs/cgroup/{cpu.max,memory.max} || true
+      - run:
+          name: Compare a single test target
+          command: |
+            set -eo pipefail
+            mkdir /tmp/data
+            for mode in baseline pch unity; do
+              echo "MODE $mode"
+              export CCACHE_DIR=/tmp/cache-$mode
+              git show HEAD:core/relinker/CMakeLists.txt > core/relinker/CMakeLists.txt
+              echo >> core/relinker/CMakeLists.txt
+              case $mode in
+                pch) echo 'target_precompile_headers(strict_nid_filter_tests PRIVATE <vector> <algorithm> <limits> <cstring> <string>)' >> core/relinker/CMakeLists.txt ;;
+                unity) echo 'set_target_properties(strict_nid_filter_tests PROPERTIES UNITY_BUILD ON UNITY_BUILD_BATCH_SIZE 4)' >> core/relinker/CMakeLists.txt ;;
+              esac
+              mkdir -p build/.cmake/api/v1/query
+              touch build/.cmake/api/v1/query/codemodel-v2
+              cmake -S . -B build -G Ninja -DANYPS5_RELINKER_ONLY=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+              if [ "$mode" = baseline ]; then
+                tar czf /tmp/data/graph.tgz build/.cmake/api/v1/reply build/compile_commands.json
+              fi
+              measure() {
+                /usr/bin/time -f "$mode $1 wall_s=%e max_child_kb=%M" ninja -C build -j4 strict_nid_filter_tests
+              }
+              if ! measure cold; then
+                echo "FAILED cold $mode"
+                if [ "$mode" = baseline ]; then exit 1; fi
+                mv build "out-$mode"
+                continue
+              fi
+              cp build/.ninja_log /tmp/data/$mode-cold
+              measure noop
+              touch core/relinker/relinker/src/analysis/UnusedNidFilter/StrictReachability.cpp
+              measure touch
+              echo >> core/relinker/relinker/src/analysis/UnusedNidFilter/StrictReachability.cpp
+              measure edit
+              git restore core/relinker/relinker/src/analysis/UnusedNidFilter/StrictReachability.cpp
+              ninja -C build -t clean strict_nid_filter_tests
+              measure warm
+              ccache -s
+              ctest --test-dir build --no-tests=error --output-on-failure -R '^strict_nid_filter$'
+              mv build "out-$mode"
+            done
+      - store_artifacts:
+          path: /tmp/data
+workflows:
+  experiments:
+    jobs:
+      - relinker-batches
+
