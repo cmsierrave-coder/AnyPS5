@@ -1,16 +1,32 @@
 name: Windows MSYS2
 
 on:
-  schedule:
-    - cron: '23 8 * * *'
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Fork branch, tag or commit to check out
+        type: string
+        required: false
+      targets:
+        description: Space- or comma-separated CMake/Ninja targets
+        type: string
+        required: false
+      ctest_regex:
+        description: CTest -R filter for the selected component
+        type: string
+        required: false
+      full:
+        description: Explicitly request the full build and CTest suite
+        type: boolean
+        default: false
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-msys2-${{ github.ref }}
-  cancel-in-progress: true
+  group: windows-msys2-${{ inputs.source_ref || github.ref }}
+  cancel-in-progress: false
 
 env:
   PYTHONUTF8: "1"
@@ -27,9 +43,32 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Validate build scope
+        shell: pwsh
+        env:
+          TARGETS: ${{ inputs.targets }}
+          CTEST_REGEX: ${{ inputs.ctest_regex }}
+          FULL_BUILD: ${{ inputs.full }}
+        run: |
+          $hasTargets = -not [string]::IsNullOrWhiteSpace($env:TARGETS)
+          $hasFilter = -not [string]::IsNullOrWhiteSpace($env:CTEST_REGEX)
+          if ($env:FULL_BUILD -eq 'true') {
+            if ($hasTargets -or $hasFilter) { throw 'Use full=true by itself to request the full suite.' }
+          } else {
+            if (-not ($hasTargets -and $hasFilter)) {
+              throw 'Provide both targets and ctest_regex for a focused run.'
+            }
+            $targets = @($env:TARGETS.Trim() -split '[,\s]+' | Where-Object { $_ })
+            $invalidTargets = $targets | Where-Object {
+              $_ -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.+-]*$' -or $_ -in @('all', 'libs', 'test', 'clean', 'install', 'rebuild_cache')
+            }
+            if (-not $targets -or $invalidTargets) {
+              throw 'Provide specific CMake target names for the selected component.'
+            }
+          }
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
       - id: submodules
         name: Key the submodules on their commits
@@ -73,18 +112,52 @@ jobs:
         env:
           MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:MSYS2_LOCATION\ucrt64\bin"
-      - uses: hendrikmuhs/ccache-action@v1.2.27
+      - uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: msys2
-          save: ${{ github.ref == 'refs/heads/main' }}
-          evict-old-files: job
+          save: false
+          max-size: 2G
+      - id: ccache-path
+        name: Locate the compiler cache
+        shell: pwsh
+        run: |
+          $path = ccache --get-config cache_dir
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($path)) {
+            throw 'Could not locate the compiler cache.'
+          }
+          "path=$path" >> $env:GITHUB_OUTPUT
       - id: ffmpeg-cache
         uses: actions/cache/restore@v6
         with:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-msys2-${{ steps.submodules.outputs.ffmpeg }}
+      - id: seed-inputs
+        name: Identify the MSYS2 packages and configure inputs
+        shell: msys2 {0}
+        run: |
+          set -eo pipefail
+          packages=$(pacman -Q | sha256sum | cut -d' ' -f1)
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+      - id: seed-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/configure-seed.cmake
+          key: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
       - shell: cmd
-        run: cmake -S . -B build %CONFIGURE% "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+        env:
+          SEED_HIT: ${{ steps.seed-cache.outputs.cache-hit }}
+        run: |
+          if "%SEED_HIT%"=="true" set CONFIGURE=-C "%RUNNER_TEMP%\configure-seed.cmake" %CONFIGURE%
+          cmake -S . -B build %CONFIGURE% -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
+      - if: steps.seed-cache.outputs.cache-hit != 'true'
+        shell: cmd
+        run: python tools/configure_seed.py build/CMakeCache.txt "%RUNNER_TEMP%\configure-seed.cmake"
+      - if: steps.seed-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/configure-seed.cmake
+          key: ${{ steps.seed-cache.outputs.cache-primary-key }}
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         continue-on-error: true
@@ -94,14 +167,112 @@ jobs:
       - name: Check that every test executable is registered with ctest
         shell: cmd
         run: python tools/check_test_registration.py build
-      - shell: cmd
+      - name: Build selected targets
+        if: ${{ !inputs.full }}
+        shell: pwsh
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          $targets = @($env:TARGETS.Trim() -split '[,\s]+' | Where-Object { $_ })
+          cmake --build build --parallel 4 --target @targets
+          exit $LASTEXITCODE
+      - name: Build all default targets
+        if: ${{ inputs.full }}
+        shell: cmd
         run: cmake --build build
-      - shell: cmd
+      - name: Build all guest libraries
+        if: ${{ inputs.full }}
+        shell: cmd
         run: cmake --build build --target libs
-      - shell: cmd
+      - name: Run selected CTest tests
+        if: ${{ !inputs.full }}
+        shell: pwsh
+        working-directory: build
+        env:
+          CTEST_REGEX: ${{ inputs.ctest_regex }}
+        run: |
+          ctest --output-on-failure --timeout 120 --parallel 4 --output-log ctest.log --output-junit ctest.xml --no-tests=error -R $env:CTEST_REGEX
+          exit $LASTEXITCODE
+      - name: Run the full CTest suite
+        if: ${{ inputs.full }}
+        shell: cmd
         working-directory: build
         run: ctest --output-on-failure --timeout 120 --parallel 4 --output-log ctest.log --output-junit ctest.xml --no-tests=error
-      - run: python tools/check_skips.py build/ctest.xml --job windows
+      - name: Check full-suite skips
+        if: ${{ inputs.full }}
+        run: python tools/check_skips.py build/ctest.xml --job windows
+      - name: Exercise package and compiler inventory keys
+        shell: msys2 {0}
+        id: altered
+        run: |
+          set -eo pipefail
+          pacman -Q > /tmp/old
+          for pkg in tree jq dos2unix; do
+            if ! pacman -Q "$pkg" >/dev/null 2>&1; then pacman -S --noconfirm "$pkg" && break; fi
+          done
+          pacman -Q > /tmp/new
+          diff /tmp/old /tmp/new || true
+          hash=$(sha256sum /tmp/new | cut -d' ' -f1)
+          echo "packages=$hash" >> "$GITHUB_OUTPUT"
+          echo "compiler=$(sed '/gcc /s/$/-synthetic/' /tmp/old | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - name: Check key variants
+        env:
+          BASE: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          ARCH: configure-seed-msys2-arm64-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          MODULE: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-synthetic-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          PACKAGE: configure-seed-msys2-${{ runner.arch }}-${{ steps.altered.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          COMPILER: configure-seed-msys2-${{ runner.arch }}-${{ steps.altered.outputs.compiler }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+        run: |
+          echo "Evidence keys $BASE $ARCH $MODULE $PACKAGE $COMPILER"
+          test "$BASE" != "$ARCH" && test "$BASE" != "$MODULE" && test "$BASE" != "$COMPILER"
+          if [ "$BASE" = "$PACKAGE" ]; then echo "no package change"; fi
+      - run: echo >> core/libs/CMakeLists.txt
+      - name: Check key for core/libs/CMakeLists.txt
+        env:
+          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
+        run: |
+          echo "Evidence core/libs/CMakeLists.txt $ACTUAL $EXPECTED"
+          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
+          git restore -- core/libs/CMakeLists.txt
+      - run: echo >> tools/configure_seed.py
+      - name: Check key for tools/configure_seed.py
+        env:
+          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
+        run: |
+          echo "Evidence tools/configure_seed.py $ACTUAL $EXPECTED"
+          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
+          git restore -- tools/configure_seed.py
+      - run: echo >> .github/workflows/windows-msys2.yml
+      - name: Check key for .github/workflows/windows-msys2.yml
+        env:
+          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
+        run: |
+          echo "Evidence .github/workflows/windows-msys2.yml $ACTUAL $EXPECTED"
+          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
+          git restore -- .github/workflows/windows-msys2.yml
+      - run: echo >> CMakeLists.txt
+      - name: Check key for CMakeLists.txt
+        env:
+          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
+        run: |
+          echo "Evidence CMakeLists.txt $ACTUAL $EXPECTED"
+          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
+          git restore -- CMakeLists.txt
+
+      - name: Check missing empty invalid and damaged preload
+        shell: cmd
+        run: python -u seed_fault.py
+      - name: Save compiler cache
+        if: ${{ always() && steps.ccache-path.outcome == 'success' }}
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ steps.ccache-path.outputs.path }}
+          key: ccache-msys2-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         run: |
