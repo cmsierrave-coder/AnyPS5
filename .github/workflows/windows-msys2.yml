@@ -20,6 +20,6 @@ jobs:
         run: |
           export GITHUB_REPOSITORY=boykopovar/AnyPS5
           git fetch --quiet --no-tags https://github.com/boykopovar/AnyPS5.git '+refs/heads/main:refs/remotes/upstream/main'
-          python3 tools/pr_overlap.py --names guest_json_export_objects
+          git branch codex/build-json-objects HEAD
+          gh api --paginate 'repos/boykopovar/AnyPS5/pulls?state=open&base=main&per_page=100' --jq '.[] | "refs/pull/\(.number)/head"' | git fetch --quiet --no-tags https://github.com/boykopovar/AnyPS5.git --stdin
           python3 tools/pr_overlap.py --branch codex/build-json-objects --head-repo cmsierrave-coder/AnyPS5
-
