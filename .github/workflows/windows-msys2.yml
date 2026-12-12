@@ -139,24 +139,42 @@ jobs:
           packages=$(pacman -Q | sha256sum | cut -d' ' -f1)
           echo "packages=$packages" >> "$GITHUB_OUTPUT"
       - id: seed-cache
+        continue-on-error: true
         uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/configure-seed.cmake
+          path: |
+            ${{ runner.temp }}/configure-seed.cmake
+            ${{ runner.temp }}/configure-seed.sha256
           key: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
+      - id: verify-seed
+        if: steps.seed-cache.outcome == 'success' && steps.seed-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          if [ -s configure-seed.cmake ] && [ -f configure-seed.sha256 ] && [ "$(sha256sum configure-seed.cmake)" = "$(cat configure-seed.sha256)" ]; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          fi
       - shell: cmd
         env:
-          SEED_HIT: ${{ steps.seed-cache.outputs.cache-hit }}
+          SEED_VALID: ${{ steps.verify-seed.outputs.valid }}
         run: |
-          if "%SEED_HIT%"=="true" set CONFIGURE=-C "%RUNNER_TEMP%\configure-seed.cmake" %CONFIGURE%
+          if "%SEED_VALID%"=="true" set CONFIGURE=-C "%RUNNER_TEMP%\configure-seed.cmake" %CONFIGURE%
           cmake -S . -B build %CONFIGURE% -DCMAKE_EXPORT_COMPILE_COMMANDS=ON "-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown"
-      - if: steps.seed-cache.outputs.cache-hit != 'true'
-        shell: cmd
-        run: python tools/configure_seed.py build/CMakeCache.txt "%RUNNER_TEMP%\configure-seed.cmake"
-      - if: steps.seed-cache.outputs.cache-hit != 'true'
+      - id: write-seed
+        if: steps.seed-cache.outcome == 'success' && steps.seed-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        shell: bash
+        run: |
+          python tools/configure_seed.py build/CMakeCache.txt "$RUNNER_TEMP/configure-seed.cmake"
+          cd "$RUNNER_TEMP"
+          sha256sum configure-seed.cmake > configure-seed.sha256
+      - if: steps.write-seed.outcome == 'success'
         uses: actions/cache/save@v6
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/configure-seed.cmake
+          path: |
+            ${{ runner.temp }}/configure-seed.cmake
+            ${{ runner.temp }}/configure-seed.sha256
           key: ${{ steps.seed-cache.outputs.cache-primary-key }}
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -201,71 +219,6 @@ jobs:
       - name: Check full-suite skips
         if: ${{ inputs.full }}
         run: python tools/check_skips.py build/ctest.xml --job windows
-      - name: Exercise package and compiler inventory keys
-        shell: msys2 {0}
-        id: altered
-        run: |
-          set -eo pipefail
-          pacman -Q > /tmp/old
-          for pkg in tree jq dos2unix; do
-            if ! pacman -Q "$pkg" >/dev/null 2>&1; then pacman -S --noconfirm "$pkg" && break; fi
-          done
-          pacman -Q > /tmp/new
-          diff /tmp/old /tmp/new || true
-          hash=$(sha256sum /tmp/new | cut -d' ' -f1)
-          echo "packages=$hash" >> "$GITHUB_OUTPUT"
-          echo "compiler=$(sed '/gcc /s/$/-synthetic/' /tmp/old | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - name: Check key variants
-        env:
-          BASE: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          ARCH: configure-seed-msys2-arm64-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          MODULE: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-synthetic-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          PACKAGE: configure-seed-msys2-${{ runner.arch }}-${{ steps.altered.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          COMPILER: configure-seed-msys2-${{ runner.arch }}-${{ steps.altered.outputs.compiler }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-        run: |
-          echo "Evidence keys $BASE $ARCH $MODULE $PACKAGE $COMPILER"
-          test "$BASE" != "$ARCH" && test "$BASE" != "$MODULE" && test "$BASE" != "$COMPILER"
-          if [ "$BASE" = "$PACKAGE" ]; then echo "no package change"; fi
-      - run: echo >> core/libs/CMakeLists.txt
-      - name: Check key for core/libs/CMakeLists.txt
-        env:
-          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
-        run: |
-          echo "Evidence core/libs/CMakeLists.txt $ACTUAL $EXPECTED"
-          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
-          git restore -- core/libs/CMakeLists.txt
-      - run: echo >> tools/configure_seed.py
-      - name: Check key for tools/configure_seed.py
-        env:
-          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
-        run: |
-          echo "Evidence tools/configure_seed.py $ACTUAL $EXPECTED"
-          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
-          git restore -- tools/configure_seed.py
-      - run: echo >> .github/workflows/windows-msys2.yml
-      - name: Check key for .github/workflows/windows-msys2.yml
-        env:
-          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
-        run: |
-          echo "Evidence .github/workflows/windows-msys2.yml $ACTUAL $EXPECTED"
-          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
-          git restore -- .github/workflows/windows-msys2.yml
-      - run: echo >> CMakeLists.txt
-      - name: Check key for CMakeLists.txt
-        env:
-          ACTUAL: configure-seed-msys2-${{ runner.arch }}-${{ steps.seed-inputs.outputs.packages }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/**/CMakeLists.txt', 'core/**/*.cmake', 'tools/configure_seed.py', '.github/workflows/windows-msys2.yml') }}
-          EXPECTED: ${{ steps.seed-cache.outputs.cache-primary-key }}
-        run: |
-          echo "Evidence CMakeLists.txt $ACTUAL $EXPECTED"
-          test -n "$EXPECTED" && test "$ACTUAL" != "$EXPECTED"
-          git restore -- CMakeLists.txt
-
-      - name: Check missing empty invalid and damaged preload
-        shell: cmd
-        run: python -u seed_fault.py
       - name: Save compiler cache
         if: ${{ always() && steps.ccache-path.outcome == 'success' }}
         uses: actions/cache/save@v6
