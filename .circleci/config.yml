@@ -1,0 +1,26 @@
+version: 2.1
+jobs:
+  codegen-profile:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    steps:
+      - checkout
+      - run:
+          name: Linux dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build time nasm
+      - run:
+          name: Compare dependency and compiler costs
+          command: |
+            set -eo pipefail
+            export CCACHE_DISABLE=1
+            g++ --version
+            git rev-parse HEAD
+            bash .circleci/measure.sh
+workflows:
+  compile-profile:
+    jobs:
+      - codegen-profile
+
