@@ -58,7 +58,7 @@ jobs:
               done
               cd ..
             done
-            python3 - <<'PY'
+            python3 - \<<'PY'
             import json,re
             def commands(mode):
                 records=json.load(open('/tmp/profile/'+mode+'.json'))
