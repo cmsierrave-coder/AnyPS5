@@ -6,6 +6,10 @@
 #include <stdexcept>
 #include <thread>
 
+struct PthreadSpinlockPrivate {
+    std::atomic<std::thread::id> owner{};
+};
+
 namespace {
 
 constexpr int GUEST_EPERM = 1;
