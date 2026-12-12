@@ -1,0 +1,81 @@
+version: 2.1
+
+jobs:
+  linux-generator-checks:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - checkout
+      - run:
+          name: Install the Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales time
+      - run:
+          name: Key the caches on the submodule revisions
+          command: git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules > /tmp/anyps5-submodules
+      - run:
+          name: Prepare pinned dependencies
+          command: |
+            git -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git submodule update --init --recursive --depth 1 --jobs 6
+      - run:
+          name: Configure and inventory
+          command: |
+            mkdir -p build/.cmake/api/v1/query /tmp/profile
+            touch build/.cmake/api/v1/query/codemodel-v2
+            cmake --version
+            ninja --version
+            g++ --version
+            ld --version
+            lscpu | head -25
+            cat /sys/fs/cgroup/{cpu.max,memory.max} || true
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_EXPORT_COMPILE_COMMANDS=ON '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+            cmake -S . -B build
+            tar czf /tmp/profile/model.tar.gz build/.cmake/api/v1/reply build/compile_commands.json
+      - run:
+          name: Verify focused header consumers
+          command: |
+            set -eo pipefail
+            dir=core/libs/prx/libfontconfig
+            cmake --build build -j4 --target relinker guest_fontconfig_tests run_report_revision
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^(run_report_revision|relinker_executables|guest_fontconfig)$'
+            cp build/.ninja_log /tmp/profile/initial
+            ccache -s
+            ninja -C build -t deps > /tmp/profile/deps.txt
+            gzip /tmp/profile/deps.txt
+            focus() {
+              echo "CASE $1"
+              ninja -C build -d explain -j4 libfontconfig 2>&1 | tee "/tmp/profile/$1.txt"
+              sha256sum build/$dir/FontconfigData.hpp
+              stat -c %y build/$dir/FontconfigData.hpp
+            }
+            focus noop
+            touch "$dir/GenerateData.cmake"
+            focus unchanged
+            ! grep 'Building CXX object .*libfontconfig.dir' /tmp/profile/unchanged.txt || exit 1
+            touch "$dir/Objects.cpp"
+            focus implementation
+            touch "$dir/include/Config.hpp"
+            focus header
+            cp "$dir/GenerateData.cmake" /tmp/candidate
+            sed -i '$d' "$dir/GenerateData.cmake"
+            echo 'file(WRITE "${OUTPUT}" "${data}")' >> "$dir/GenerateData.cmake"
+            focus baseline
+            grep 'Building CXX object .*libfontconfig.dir' /tmp/profile/baseline.txt
+            cp /tmp/candidate "$dir/GenerateData.cmake"
+            echo "'zz_test.orth'" >> 3rdparty/fontconfig/fc-lang/meson.build
+            focus changed
+            grep 'Building CXX object .*libfontconfig.dir' /tmp/profile/changed.txt
+            git -C 3rdparty/fontconfig restore fc-lang/meson.build
+            focus restored
+            ccache -s
+      - store_artifacts:
+          path: /tmp/profile
+workflows:
+  focused:
+    jobs:
+      - linux-generator-checks
