@@ -178,7 +178,10 @@ jobs:
               return [re.sub(r' -o [^ ]+ ', ' ',r['command']) for r in selected]
           a,b=cmds('build/compile_commands.json'),cmds('shared.json')
           print(set(a),set(b))
-          assert len(a)==6 and len(b)==1 and set(a)==set(b)
+          assert len(a)==6 and len(b)==1 and len(set(a))==1
+          flag='-fzero-init-padding-bits=all '
+          assert a[0].count(flag)==15 and b[0].count(flag)==10
+          assert a[0].replace(flag,'',5)==b[0]
           PY
           git restore core/libs/prx/libSceJson2/CMakeLists.txt
           cmake -S . -B build
