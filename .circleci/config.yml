@@ -1,0 +1,33 @@
+version: 2.1
+jobs:
+  pthread-private:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    steps:
+      - checkout
+      - run:
+          name: Linux dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build time nasm ccache pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales
+      - run:
+          name: Compare dependency and compiler costs
+          command: |
+            set -eo pipefail
+            export CCACHE_DISABLE=1
+            g++ --version
+            git rev-parse HEAD
+            bash .circleci/measure.sh
+      - run:
+          name: Focused pthread tests
+          command: |
+            git -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git submodule update --init --recursive --depth 1 --jobs 6
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+            ninja -C build -j4 -k 8 guest_pthread_barrier_tests guest_pthread_spin_tests guest_kernel_barrier_init_bounds_tests guest_kernel_barrier_lifecycle_bounds_tests guest_kernel_spinlock_bounds_tests guest_kernel_sys_barrier_tests guest_kernel_pthread_sync_tests guest_pthread_setname_tests
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^(guest_pthread_barrier|guest_pthread_spin|guest_kernel_barrier_init_bounds|guest_kernel_barrier_lifecycle_bounds|guest_kernel_spinlock_bounds|guest_kernel_sys_barrier|guest_kernel_pthread_sync|guest_pthread_setname)$'
+workflows:
+  pthread-checks:
+    jobs:
+      - pthread-private
+
