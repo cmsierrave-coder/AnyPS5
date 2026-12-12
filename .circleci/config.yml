@@ -33,7 +33,7 @@ jobs:
             ld --version
             lscpu | head -25
             cat /sys/fs/cgroup/{cpu.max,memory.max} || true
-            git show HEAD~2:core/libs/CMakeLists.txt > core/libs/CMakeLists.txt
+            git show b947707d9401e96643957c826d16edd9ad6b6a9d:core/libs/CMakeLists.txt > core/libs/CMakeLists.txt
             cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_EXPORT_COMPILE_COMMANDS=ON '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
 
       - run:
@@ -52,8 +52,9 @@ jobs:
               echo "$mode ${#objects[@]} objects"
               if [ "$mode" = baseline ]; then test ${#objects[@]} = 10; else test ${#objects[@]} = 2; fi
               ninja -t commands "${objects[@]}" | grep Sha1.cpp | head -n 10
+              ninja -j4 "${objects[@]}"
               for i in 1 2 3; do
-                touch ../core/libs/nid/src/{NidCompute,Sha1}.cpp
+                python3 -c "from pathlib import Path; import sys; [Path(f).unlink() for f in sys.argv[1:]]" "${objects[@]}"
                 /usr/bin/time -f "$mode trial $i wall=%e user=%U rss=%M" ninja -j4 "${objects[@]}"
               done
               ninja -j4 "${objects[@]}"
