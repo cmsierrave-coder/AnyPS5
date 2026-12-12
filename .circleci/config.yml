@@ -1,0 +1,81 @@
+version: 2.1
+
+jobs:
+  json-object-checks:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - checkout
+      - run:
+          name: Install the Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales time
+      - run:
+          name: Key the caches on the submodule revisions
+          command: git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules > /tmp/anyps5-submodules
+      - run:
+          name: Prepare pinned dependencies
+          command: |
+            git -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git submodule update --init --recursive --depth 1 --jobs 6
+      - run:
+          name: Configure and inventory
+          command: |
+            mkdir -p build/.cmake/api/v1/query /tmp/profile
+            touch build/.cmake/api/v1/query/codemodel-v2
+            cmake --version
+            ninja --version
+            g++ --version
+            ld --version
+            lscpu | head -25
+            cat /sys/fs/cgroup/{cpu.max,memory.max} || true
+            git restore --source=0c8c74bee653afb1629b534bf93bb570fe5ed951 core/libs/prx/libSceJson2/CMakeLists.txt
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_EXPORT_COMPILE_COMMANDS=ON '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+
+      - run:
+          name: Compare isolated JSON object requests
+          command: |
+            set -eo pipefail
+            export CCACHE_DISABLE=1
+            for mode in baseline shared; do
+              if [ "$mode" = shared ]; then
+                git restore core/libs/prx/libSceJson2/CMakeLists.txt
+                cmake -S . -B build
+              fi
+              cp build/compile_commands.json /tmp/profile/$mode.json
+              cd build
+              mapfile -t objs < <(ninja -t targets all | cut -d: -f1 | grep -E '^core/libs/prx/libSceJson2/CMakeFiles/guest_json_((legacy_self|kernel_initialization|file|legacy_handlers|legacy_serialization|float_failure)_tests|export_objects)[.]dir/Export.cpp.o$')
+              echo "$mode ${#objs[@]} objects"
+              if [ "$mode" = baseline ]; then test ${#objs[@]} = 6; else test ${#objs[@]} = 1; fi
+              ninja -j4 "${objs[@]}"
+              for trial in 1 2 3; do
+                rm -- "${objs[@]}"
+                /usr/bin/time -f "$mode trial $trial wall=%e rss=%M" ninja -j4 "${objs[@]}"
+              done
+              cd ..
+            done
+            python3 - <<'PY'
+            import json,re
+            def commands(mode):
+                records=json.load(open('/tmp/profile/'+mode+'.json'))
+                return {re.sub(r' -o [^ ]+ ', ' ',r['command']) for r in records if re.search(r'guest_json_((legacy_self|kernel_initialization|file|legacy_handlers|legacy_serialization|float_failure)_tests|export_objects)[.]dir/Export.cpp.o$',r['output'])}
+            a,b=commands('baseline'),commands('shared')
+            print(a,b)
+            assert len(a)==len(b)==1 and {x.replace('-fPIE','-fPIC') for x in a}==b
+            PY
+            unset CCACHE_DISABLE
+            for mode in clean touched; do
+              if [ "$mode" = touched ]; then touch core/libs/prx/libSceJson2/Export.cpp; fi
+              cmake --build build -j4 --target guest_json_legacy_self_tests guest_json_kernel_initialization_tests guest_json_file_tests guest_json_legacy_handlers_tests guest_json_legacy_serialization_tests guest_json_float_failure_tests
+              ctest --test-dir build --output-on-failure --no-tests=error -R '^guest_json_(legacy_self|kernel_initialization|file|legacy_handlers|legacy_serialization|float_failure(_maps_scan)?|legacy_((value_)?array_|object_|copy_)?heap_exception_.+)$'
+            done
+      - store_artifacts:
+          path: /tmp/profile
+workflows:
+  focused:
+    jobs:
+      - json-object-checks
