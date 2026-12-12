@@ -1,0 +1,73 @@
+version: 2.1
+
+jobs:
+  kernel-nid-checks:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - checkout
+      - run:
+          name: Install the Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales time
+      - run:
+          name: Key the caches on the submodule revisions
+          command: git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules > /tmp/anyps5-submodules
+      - run:
+          name: Prepare pinned dependencies
+          command: |
+            git -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git submodule update --init --recursive --depth 1 --jobs 6
+      - run:
+          name: Configure and inventory
+          command: |
+            mkdir -p build/.cmake/api/v1/query /tmp/profile
+            touch build/.cmake/api/v1/query/codemodel-v2
+            cmake --version
+            ninja --version
+            g++ --version
+            ld --version
+            lscpu | head -25
+            cat /sys/fs/cgroup/{cpu.max,memory.max} || true
+            git show HEAD~2:core/libs/CMakeLists.txt > core/libs/CMakeLists.txt
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_EXPORT_COMPILE_COMMANDS=ON '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+
+      - run:
+          name: Benchmark just kernel NID object edges and run kernel tests
+          command: |
+            set -eo pipefail
+            export CCACHE_DISABLE=1
+            for mode in baseline shared; do
+              if [ "$mode" = shared ]; then
+                git restore core/libs/CMakeLists.txt
+                cmake -S . -B build
+              fi
+              cp build/compile_commands.json /tmp/profile/$mode.json
+              cd build
+              mapfile -t objects < <(ninja -t targets all | cut -d: -f1 | grep -E '^core/libs/CMakeFiles/guest_kernel_(sys_paths_tests|mapper_export_parity_tests|sys_pwrite_tests|sys_threads_tests|sys_wait_tests|nid_objects)\.dir/nid/src/(Sha1|NidCompute)\.cpp.o$')
+              echo "$mode ${#objects[@]} objects"
+              if [ "$mode" = baseline ]; then test ${#objects[@]} = 10; else test ${#objects[@]} = 2; fi
+              ninja -t commands "${objects[@]}" | grep Sha1.cpp | head -n 10
+              for i in 1 2 3; do
+                touch ../core/libs/nid/src/{NidCompute,Sha1}.cpp
+                /usr/bin/time -f "$mode trial $i wall=%e user=%U rss=%M" ninja -j4 "${objects[@]}"
+              done
+              ninja -j4 "${objects[@]}"
+              cd ..
+            done
+            unset CCACHE_DISABLE
+            cmake --build build --parallel 4 --target guest_kernel_sys_paths_tests guest_kernel_mapper_export_parity_tests guest_kernel_sys_pwrite_tests guest_kernel_sys_threads_tests guest_kernel_sys_wait_tests
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^guest_kernel_(sys_(paths|threads|wait)_.+|mapper_export_parity(_patched)?|sys_pwrite(_patched)?)$'
+            touch core/libs/nid/src/Sha1.cpp
+            cmake --build build --parallel 4 --target guest_kernel_sys_paths_tests guest_kernel_mapper_export_parity_tests guest_kernel_sys_pwrite_tests guest_kernel_sys_threads_tests guest_kernel_sys_wait_tests
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^guest_kernel_(sys_(paths|threads|wait)_.+|mapper_export_parity(_patched)?|sys_pwrite(_patched)?)$'
+      - store_artifacts:
+          path: /tmp/profile
+workflows:
+  focused:
+    jobs:
+      - kernel-nid-checks
