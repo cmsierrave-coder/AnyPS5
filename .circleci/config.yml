@@ -38,7 +38,7 @@ jobs:
             ctest --test-dir build -R '^guest_audio_in_(capture|no_device|open_within|open_stall)$' --no-tests=error -V --output-junit test-results/references.xml
             python3 tools/select_tests.py dump build /tmp/graph.json
             python3 tools/select_tests.py references sceAudioInGetGain --graph /tmp/graph.json > /tmp/ref.json
-            python3 - <<'PY'
+            python3 - \<<'PY'
             import json,sys
             from pathlib import Path
             sys.path.insert(0,'tools')
