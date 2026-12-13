@@ -1,0 +1,80 @@
+version: 2.1
+
+jobs:
+  linux-audio-libraries:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - checkout
+      - run: git checkout --detach 8b1c209e8062bd48dc41bf59ec678e2d2d4b242f && git rev-parse HEAD && uname -m && g++ --version
+      - run:
+          name: Install the Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales
+      - run:
+          name: Key the caches on the submodule revisions
+          command: git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules > /tmp/anyps5-submodules
+      - restore_cache:
+          keys:
+            - anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+      - run:
+          name: Check out dependencies
+          command: |
+            git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60               -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git               submodule update --init --recursive --depth 1 --jobs 8
+      - run:
+          name: Configure AnyPS5
+          command: |
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON               -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache               '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+      - run:
+          name: Build and test selected audio libraries
+          command: |
+            python3 - \<<'PY'
+            from pathlib import Path
+            p=Path("core/libs/prx/libSceAudioOut/tests/AudioOutDefaultOpen.cpp")
+            s=p.read_text().replace('int closed = 0;', 'std::atomic<int> closed = 0;')
+            s=s.replace('++closed; }','++closed; closed.notify_all(); }')
+            s=s.replace('openHeld = true;', 'openHeld = true; openHeld.notify_all();')
+            s=s.replace('while (holdOpen) std::this_thread::sleep_for(std::chrono::milliseconds(1));','holdOpen.wait(true);')
+            a=s.index('            Require(openHeld &&')
+            b=s.index('            return 0;',a)
+            s=s[:a]+"""
+                        openHeld.wait(false);
+                        Require(closed == 1 && opened == 1, "initial owner");
+                        Require(sceAudioOutClose(port) == 0, "close pending");
+                        outputDevices = 0;
+                        endpointAbsent = true;
+                        const int next = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 1);
+                        Require(next == port && opened == 1, "reuse");
+                        holdOpen = false;
+                        holdOpen.notify_all();
+                        closed.wait(1);
+                        Require(opened == 2 && closed == 2 && device == 8, "stale close");
+                        Require(sceAudioOutOutput(next, samples.data()) == 256 && queuedLive == 0 && queuedDead == 0, "stale installed");
+                        outputDevices = 2;
+                        endpointAbsent = false;
+                        nowUs += 2000000;
+                        Require(sceAudioOutOutput(next, samples.data()) == 256 && queuedLive == 1 && queuedDead == 0 && device == 9, "fresh output");
+                        Require(sceAudioOutClose(next) == 0 && closed == 3 && opened == 3, "final close");
+                        std::puts("same slot, 3 opens, 3 closes, 1 fresh queue");
+            """+s[b:]
+            p.write_text(s)
+            PY
+            cmake --build build --parallel 4 --target audio_out_default_open_tests
+            ctest --test-dir build -V --no-tests=error --repeat until-fail:10 -R '^audio_out_default_open_slow_reopen$'
+      - save_cache:
+          key: anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+          paths:
+            - /home/circleci/.cache/ccache
+            - build/externals
+
+workflows:
+  audio-libraries-linux:
+    jobs:
+      - linux-audio-libraries
+
+
