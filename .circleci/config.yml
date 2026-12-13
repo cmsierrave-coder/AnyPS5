@@ -1,0 +1,74 @@
+version: 2.1
+
+jobs:
+  linux-graph:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - checkout
+      - run: git checkout --detach b92374e359550ea7eec739cf615403df96d7fc7a && git rev-parse HEAD && uname -m && g++ --version
+      - run:
+          name: Install the Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales
+      - run:
+          name: Key the caches on the submodule revisions
+          command: git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules > /tmp/anyps5-submodules
+      - restore_cache:
+          keys:
+            - anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+      - run:
+          name: Check out dependencies
+          command: |
+            git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60               -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git               submodule update --init --recursive --depth 1 --jobs 8
+      - run:
+          name: Configure AnyPS5
+          command: |
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON               -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache               '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+      - run:
+          name: Build and test test references
+          command: |
+            cmake --build build --parallel 4 --target guest_audio_in_tests
+            mkdir -p build/test-results
+            ctest --test-dir build -R '^guest_audio_in_(capture|no_device|open_within|open_stall)$' --no-tests=error -V --output-junit test-results/references.xml
+            python3 tools/select_tests.py dump build /tmp/graph.json
+            python3 tools/select_tests.py references sceAudioInGetGain --graph /tmp/graph.json > /tmp/ref.json
+            python3 - <<'PY'
+            import json,sys
+            from pathlib import Path
+            sys.path.insert(0,'tools')
+            import select_tests as st
+            root = Path.cwd()
+            refs = json.load(open('/tmp/ref.json'))['references']
+            graph = st.load_graph('/tmp/graph.json')
+            path = 'core/libs/tests/GuestAudioIn.cpp'
+            hit = next(r for r in refs if r['path']==path)
+            print('REFERENCE',hit)
+            cases = ['guest_audio_in_'+s for s in ('capture','no_device','open_stall','open_within')]
+            assert any(e['tests']==cases for e in hit['executables'])
+            assert not st.test_references(root,'nonexistentAudioIn__negative_control',graph)['references']
+            for name in cases:
+                graph['tests'].pop(name)
+            result = st.test_references(root,'sceAudioInGetGain',graph)['references']
+            print('REMOVED REGISTRATIONS',next(r for r in result if r['path']==path))
+            assert not next(r for r in result if r['path']==path)['executables']
+            print('Negative controls passed')
+            PY
+      - store_test_results:
+          path: build/test-results
+      - save_cache:
+          key: anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+          paths:
+            - /home/circleci/.cache/ccache
+            - build/externals
+
+workflows:
+  graph-linux:
+    jobs:
+      - linux-graph
+
