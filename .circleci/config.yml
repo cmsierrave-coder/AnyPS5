@@ -1,0 +1,121 @@
+version: 2.1
+
+jobs:
+  linux-audio-libraries:
+    docker:
+      - image: cimg/base:2026.11-24.04
+    resource_class: large
+    environment:
+      CCACHE_DIR: /home/circleci/.cache/ccache
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - checkout
+      - run: git checkout --detach fee2894b875b220aa8e5e7e69f91e4df62cdcef3 && git rev-parse HEAD && uname -m && g++ --version
+      - run:
+          name: Install the Linux build dependencies
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc g++ cmake ninja-build ccache nasm pkg-config libx11-dev libxext-dev libxrandr-dev libasound2-dev libpulse-dev locales
+      - run:
+          name: Key the caches on the submodule revisions
+          command: git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules > /tmp/anyps5-submodules
+      - restore_cache:
+          keys:
+            - anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+      - run:
+          name: Check out dependencies
+          command: |
+            git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60               -c submodule.3rdparty/cairo.url=https://github.com/sailfishos-mirror/cairo.git               submodule update --init --recursive --depth 1 --jobs 8
+      - run:
+          name: Configure AnyPS5
+          command: |
+            cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON               -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++               -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache               '-DANYPS5_AGC_EXECUTION_TESTS=F16ToF32Unpack;F64FmaSubnormals;RegistrationPrepareShutdown'
+      - run:
+          name: Build and test selected audio libraries
+          command: |
+            cmake --build build --parallel 4 --target audio_out_vibration_device_tests audio_out_shutdown_tests
+            mkdir -p build/test-results
+            ctest --test-dir build --parallel 4 --output-on-failure --no-tests=error               -V -R '^(audio_out_vibration_device_(open_failure|discovery_failure|disconnect|quad)|audio_out_shutdown.*)$' --output-junit test-results/audio-library-tests.xml
+      - run:
+          name: Quiescent mock snapshots and ABI negative control
+          command: |
+            set -eu
+            git fetch origin 97f7f9aadde12a8b78ecd2e060482e4d8984bc5b
+            f=core/libs/tests/GuestAudioOutSystemStateOutputTimeBounds.cpp
+            git show FETCH_HEAD:$f > "$f"
+            python3 - <<'PY'
+            from pathlib import Path
+            p=Path("core/libs/prx/libSceAudioOut/tests/AudioOutVibrationDevice.cpp")
+            s=p.read_text()
+            i=s.index('        const int expectedOpens')
+            t=r"""
+                    for (int phase = 0; phase < 6; ++phase) {
+                        if (phase % 2 == 0) {
+                            for (int i = 0; i < 64; ++i) Run(1, false, 16384);
+                        }
+                        Require(opened == closed, "device still live");
+                        std::printf("phase %d open %d close %d clearCapacity %zu pcmCapacity %zu\n", phase, opened, closed, clears.capacity(), played.capacity());
+                        FILE* status = std::fopen("/proc/self/status", "r");
+                        Require(status != nullptr, "proc unavailable");
+                        char line[256];
+                        while (std::fgets(line, sizeof(line), status)) {
+                            const std::string_view item(line);
+                            if (item.starts_with("RssAnon:") || item.starts_with("VmSize:") || item.starts_with("VmRSS:")) std::fputs(line, stdout);
+                        }
+                        std::fclose(status);
+                    }
+                    return 0;
+            """
+            p.write_text(s[:i]+t+s[i:])
+            PY
+            cmake --build build --parallel 4 --target audio_out_vibration_device_tests guest_audio_out_system_state_output_time_bounds_tests nid_patcher
+            ctest --test-dir build -V --no-tests=error -R '^audio_out_vibration_device_open_failure.Contains($pattern) -or !$cfg.Contains($sha) -or !$cfg.Contains($targets)){throw 'invalid scope'}
+$cfg | Set-Content "$out/controls.yml" -Encoding utf8NoBOM
+python tools/check_conventions.py --base origin/main *> "$out/controls-conventions.log"; if($LASTEXITCODE){throw 'check'}
+$env:GIT_INDEX_FILE="$out/controls.index"
+git read-tree HEAD
+$obj=git hash-object -w "$out/controls.yml"
+git update-index --add --cacheinfo "100644,$obj,.circleci/config.yml"
+$treehash=git write-tree
+$ci=git commit-tree $treehash -p HEAD -m 'ci: exercise focused AudioOut tests on Linux'
+if((git diff --name-only HEAD $ci) -ne '.circleci/config.yml'){throw 'CI diff'}
+git push fork "${ci}:refs/heads/$branch"
+if($LASTEXITCODE){throw 'push'}
+$ci | Set-Content "$out/controls.sha"
+
+            lib=$(find build -path '*/unpatched/libSceAudioOut.prx' -print -quit)
+            nm -D --defined-only "$lib" | grep ' sceAudioOutGetSystemState.Contains($pattern) -or !$cfg.Contains($sha) -or !$cfg.Contains($targets)){throw 'invalid scope'}
+$cfg | Set-Content "$out/controls.yml" -Encoding utf8NoBOM
+python tools/check_conventions.py --base origin/main *> "$out/linux-conventions.log"; if($LASTEXITCODE){throw 'check'}
+$env:GIT_INDEX_FILE="$out/ci.index"
+git read-tree HEAD
+$obj=git hash-object -w "$out/controls.yml"
+git update-index --add --cacheinfo "100644,$obj,.circleci/config.yml"
+$treehash=git write-tree
+$ci=git commit-tree $treehash -p HEAD -m 'ci: exercise focused AudioOut tests on Linux'
+if((git diff --name-only HEAD $ci) -ne '.circleci/config.yml'){throw 'CI diff'}
+git push fork "${ci}:refs/heads/$branch"
+if($LASTEXITCODE){throw 'push'}
+$ci | Set-Content "$out/controls.sha"
+
+            cp "$lib" /tmp/libSceAudioOut.prx
+            patcher=$(find build -type f -name nid_patcher -print -quit)
+            "$patcher" libSceAudioOut /tmp/libSceAudioOut.prx
+            nm -D --defined-only /tmp/libSceAudioOut.prx | grep R5hemoKKID8
+            sed -i 's/std::uint64_t\[3\]/std::int64_t[3]/' "$f"
+            if cmake --build build --target guest_audio_out_system_state_output_time_bounds_tests > /tmp/reject 2>&1; then exit 1; fi
+            grep -A2 'static assertion failed' /tmp/reject
+
+      - store_test_results:
+          path: build/test-results
+      - save_cache:
+          key: anyps5-http-linux-v1-{{ checksum "/tmp/anyps5-submodules" }}
+          paths:
+            - /home/circleci/.cache/ccache
+            - build/externals
+
+workflows:
+  audio-libraries-linux:
+    jobs:
+      - linux-audio-libraries
+
