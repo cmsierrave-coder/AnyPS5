@@ -210,12 +210,16 @@ public:
 
     static void FlushAtEnd() {
         auto& log = Get();
-        if (log.abandoned.load(std::memory_order_acquire)) return;
-        if (!log.FlushFor(EndFlushLimit)) {
-            log.abandoned.store(true, std::memory_order_release);
-            return;
+        if (!log.asynchronous || log.abandoned.load(std::memory_order_acquire)) return;
+        const auto deadline = Clock::now() + EndFlushLimit;
+        const auto request = log.endRequested.fetch_add(1, std::memory_order_acq_rel) + 1;
+        while (log.endCompleted.load(std::memory_order_acquire) < request) {
+            if (Clock::now() >= deadline) {
+                log.abandoned.store(true, std::memory_order_release);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        log.FlushCoalesced(stderr);
     }
 
     std::unique_lock<std::mutex> Hold() {
@@ -297,10 +301,14 @@ private:
         std::deque<AsyncLogDetail::Entry> batch;
         std::string buffer;
         for (;;) {
+            std::uint64_t request = 0;
             {
                 std::unique_lock lock(mutex);
                 sleeping = true;
-                wake.wait_for(lock, Tick, [&] { return !pending.empty(); });
+                wake.wait_for(lock, Tick, [&] {
+                    return !pending.empty() || endRequested.load(std::memory_order_acquire) != endCompleted.load(std::memory_order_relaxed);
+                });
+                request = endRequested.load(std::memory_order_acquire);
                 sleeping = false;
                 batch.swap(pending);
                 bytes = 0;
@@ -323,6 +331,10 @@ private:
                 idle.notify_all();
             }
             try {
+                if (request != endCompleted.load(std::memory_order_relaxed)) {
+                    FlushCoalesced(stderr);
+                    endCompleted.store(request, std::memory_order_release);
+                }
                 Housekeeping();
             } catch (...) {
             }
@@ -412,6 +424,8 @@ private:
     bool sleeping = false;
     std::atomic<std::uint64_t> queued{0};
     std::atomic<std::uint64_t> finished{0};
+    std::atomic<std::uint64_t> endRequested{0};
+    std::atomic<std::uint64_t> endCompleted{0};
     std::atomic<bool> abandoned{false};
     std::mutex coalesceMutex;
     std::map<std::string, Window> windows;

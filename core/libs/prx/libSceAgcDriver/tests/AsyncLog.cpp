@@ -369,6 +369,12 @@ constexpr int ChildLines = 50;
     }).detach();
     AgcDriver::InstallAsyncLog_nid_no_patch();
     auto& log = AgcDriver::AsyncLog::Get();
+    if (mode == "summary") {
+        HeldStream blocked(stderr);
+        for (int i = 0; i < 5; ++i) log.Admit("[gpu] blocked summary\n");
+        AgcDriver::AsyncLog::FlushAtEnd();
+        std::_Exit(1);
+    }
     HeldStream held(file);
     for (int i = 0; i < ChildLines; ++i) {
         log.Defer(file, "deferred %d\n", i);
@@ -416,7 +422,7 @@ void LinesSurviveEnd(const std::string& self, const std::string& mode) {
     Check(started, "the child did not start");
     Check(status != 0, "the child did not end abnormally");
     Check(lived < 6s, "the child took too long to end");
-    if (mode == "blocked") {
+    if (mode == "blocked" || mode == "summary") {
         Check(lived >= 1900ms, "the child ended before the flush gave up");
         Check(text.empty(), "the child wrote through a held stream");
         return;
@@ -441,6 +447,7 @@ int main(int argc, char** argv) {
             LinesSurviveEnd(argv[0], "raise");
 #endif
             LinesSurviveEnd(argv[0], "blocked");
+            LinesSurviveEnd(argv[0], "summary");
             return 0;
         }
         OrderPerThread();
