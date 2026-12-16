@@ -2,7 +2,11 @@
 #define CORE_LIBS_PRX_LIBSCEHTTP_SRC_OPTIONS_HPP
 
 #include "SceTypes.hpp"
+#include "prx/libSceHttp/include/Http.hpp"
+#include "prx/libSceHttp/src/AuthCache.hpp"
 #include "prx/libSceHttp/src/Cookies.hpp"
+#include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
@@ -25,6 +29,7 @@ struct HttpOptions {
     int proxyWlanConf = 0;
     std::uint16_t proxyPort = 0;
     std::string proxyHost;
+    std::uint64_t contentLength = 0;
     std::vector<std::pair<std::string, std::string>> headers;
 };
 
@@ -45,5 +50,7 @@ bool SetHttpProxy(int id, int httpConf, int wlanConf, std::string host, std::uin
 bool SetHttpEpollId(int id, int epollId);
 bool SetHttpContextAcceptEncodingGzip(int contextId, bool enable);
 bool SetHttpEpollBinding(int id, HttpEpollHandle epoll, void* argument);
+bool SetHttpRequestContentLengthValue(int id, std::uint64_t contentLength);
+int GetHttpRequestAllHeaders(int requestId, HttpRequestHeader* headers, std::uint32_t* headerCount, char* contentLength, std::size_t* contentLengthSize);
 
 #endif

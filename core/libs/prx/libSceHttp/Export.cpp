@@ -11,6 +11,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceHttp/src/AuthCache.hpp"
 #include "prx/libSceHttp/src/Cookies.hpp"
 #include "prx/libSceHttp/src/GuestAccess.hpp"
 #include "prx/libSceHttp/src/HttpErrors.hpp"
@@ -211,6 +212,7 @@ int APS5_VABI sceHttpAuthCacheFlush(int httpCtxId) {
     std::lock_guard lock(g_stateMutex);
     if (g_contexts.empty()) return ERROR_BEFORE_INIT;
     if (!g_contexts.contains(httpCtxId)) return ERROR_INVALID_ID;
+    ClearHttpAuthCache(httpCtxId);
     return 0;
 }
 
@@ -267,18 +269,18 @@ int APS5_VABI sceHttpCreateEpoll(int http_ctx_id, HttpEpollHandle* eh) {
 int APS5_VABI sceHttpCreateRequest(int conn_id, int method, const char* path, uint64_t content_length) {
     (void)method;
     (void)path;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     AddHttpChild(id, conn_id, HttpObjectKind::Request);
+    SetHttpRequestContentLengthValue(id, content_length);
     return id;
 }
 
 int APS5_VABI sceHttpCreateRequestWithURL2(int conn_id, const char* method, const char* url, uint64_t content_length) {
     (void)method;
     (void)url;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     AddHttpChild(id, conn_id, HttpObjectKind::Request);
+    SetHttpRequestContentLengthValue(id, content_length);
     return id;
 }
 
@@ -413,8 +415,10 @@ int APS5_VABI sceHttpSetResponseHeaderMaxSize(int id, uint64_t) {
     return CheckHttpObject(id);
 }
 
-int APS5_VABI sceHttpSetRequestContentLength(int request_id, uint64_t) {
-    return CheckHttpRequest(request_id);
+int APS5_VABI sceHttpSetRequestContentLength(int request_id, uint64_t content_length) {
+    if (const int error = CheckHttpRequest(request_id)) return error;
+    SetHttpRequestContentLengthValue(request_id, content_length);
+    return 0;
 }
 
 int APS5_VABI sceHttpSetResolveRetry(int id, int32_t retry) {
@@ -485,9 +489,9 @@ int APS5_VABI sceHttpWaitRequest(HttpEpollHandle eh, HttpNBEvent* nbev, int maxe
 int APS5_VABI sceHttpCreateRequestWithURL(int conn_id, int method, const char* url, uint64_t content_length) {
     (void)method;
     (void)url;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     AddHttpChild(id, conn_id, HttpObjectKind::Request);
+    SetHttpRequestContentLengthValue(id, content_length);
     return id;
 }
 
@@ -618,9 +622,9 @@ int APS5_VABI sceHttpParseResponseHeader(const char* header, std::size_t headerL
 int APS5_VABI sceHttpCreateRequest2(int conn_id, const char* method, const char* path, uint64_t content_length) {
     (void)method;
     (void)path;
-    (void)content_length;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     AddHttpChild(id, conn_id, HttpObjectKind::Request);
+    SetHttpRequestContentLengthValue(id, content_length);
     return id;
 }
 
@@ -708,13 +712,11 @@ int APS5_VABI sceHttpsFreeCaList(int http_ctx_id, HttpsCaList* ca_list) {
 }
 
 int APS5_VABI sceHttpAuthCacheImport(int contextId, const void* buffer, std::size_t size) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ImportHttpAuthCache(contextId, buffer, size);
 }
 
 int APS5_VABI sceHttpAuthCacheExport(int contextId, void* buffer, std::size_t size, std::size_t* requiredSize) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ExportHttpAuthCache(contextId, buffer, size, requiredSize);
 }
 
 int APS5_VABI sceHttpDbgEnableProfile(void) {
@@ -746,8 +748,7 @@ int APS5_VABI sceHttpDbgShowMemoryPoolStat(void) {
 }
 
 int APS5_VABI sceHttpDbgGetConnectionStat(std::int32_t connectionId, HttpConnectionStat* stat) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return sceHttpGetConnectionStat(connectionId, stat);
 }
 
 int APS5_VABI sceHttpDbgGetRequestStat(std::int32_t requestId, HttpRequestStat* stat) {
@@ -827,8 +828,7 @@ int APS5_VABI sceHttpSetPolicyOption(int id, int policy) {
 }
 
 int APS5_VABI sceHttpRequestGetAllHeaders(int requestId, HttpRequestHeader* headers, std::uint32_t* headerCount, char* contentLength, std::size_t* contentLengthSize) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return GetHttpRequestAllHeaders(requestId, headers, headerCount, contentLength, contentLengthSize);
 }
 
 int APS5_VABI sceHttpSetDefaultAcceptEncodingGZIPEnabled(int http_ctx_id, int enable) {

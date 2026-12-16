@@ -532,9 +532,23 @@ int APS5_VABI SSL_use_PrivateKey_ASN1_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI SSL_use_certificate_ASN1_nid_postfix(void) {
+int APS5_VABI SSL_use_certificate_ASN1_nid_postfix(LibreSslSsl* ssl, const unsigned char* data, int length) {
+    static_cast<void>(ssl);
+    if (length < 0) {
+        if (length == INT_MIN || data == nullptr) NotImplemented_nid_no_patch(__func__);
+        if ((ReadGuestByte(data, 0, __func__) & 0x1f) == 0x1f) NotImplemented_nid_no_patch(__func__);
+        PutAsn1Error(Asn1HeaderTooLong);
+        PutAsn1Error(Asn1BadObjectHeader);
+        PutAsn1Error(Asn1NestedError);
+        LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
+        return 0;
+    }
+    if (length > 0 && data == nullptr) NotImplemented_nid_no_patch(__func__);
+    if (!ParseX509OuterSequenceHeader(data, length, __func__)) {
+        LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
+        return 0;
+    }
     NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 std::uint64_t APS5_VABI SSLeay_nid_postfix(void) {

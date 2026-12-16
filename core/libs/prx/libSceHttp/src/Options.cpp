@@ -22,6 +22,7 @@ constexpr std::uint32_t PrivateSslFlags = 0x2dffu;
 std::mutex g_optionsMutex;
 std::unordered_map<int, bool> g_contextAcceptEncodingGzip;
 std::unordered_map<int, HttpOptions> g_objectOptions;
+std::unordered_map<int, std::vector<std::pair<std::string, std::string>>> g_exportedRequestHeaders;
 
 bool EraseHttpHeaders(HttpOptions& options, const std::string& name) {
     return std::erase_if(options.headers, [&name](const auto& header) {
@@ -42,9 +43,13 @@ void AddHttpContext(int contextId) {
 void RemoveHttpContext(int contextId) {
     std::unique_lock lock(g_optionsMutex);
     g_contextAcceptEncodingGzip.erase(contextId);
-    if (g_contextAcceptEncodingGzip.empty()) g_objectOptions.clear();
+    if (g_contextAcceptEncodingGzip.empty()) {
+        g_objectOptions.clear();
+        g_exportedRequestHeaders.clear();
+    }
     lock.unlock();
     RemoveHttpCookieJar(contextId);
+    RemoveHttpAuthCache(contextId);
 }
 
 bool HttpInitialised() {
@@ -76,6 +81,7 @@ void AddHttpChild(int id, int parentId, HttpObjectKind kind) {
 void RemoveHttpObject(int id) {
     std::lock_guard lock(g_optionsMutex);
     g_objectOptions.erase(id);
+    g_exportedRequestHeaders.erase(id);
 }
 
 std::optional<HttpOptions> FindHttpOptions(int id) {
@@ -159,6 +165,57 @@ bool SetHttpEpollBinding(int id, HttpEpollHandle epoll, void* argument) {
     found->second.epoll = epoll;
     found->second.epollArgument = argument;
     return true;
+}
+
+bool SetHttpRequestContentLengthValue(int id, std::uint64_t contentLength) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end() || found->second.kind != HttpObjectKind::Request) return false;
+    found->second.contentLength = contentLength;
+    return true;
+}
+
+int GetHttpRequestAllHeaders(int requestId, HttpRequestHeader* headers, std::uint32_t* headerCount, char* contentLength, std::size_t* contentLengthSize) {
+    if (!HttpInitialised()) return ERROR_BEFORE_INIT;
+    if (!headerCount) return ERROR_INVALID_VALUE;
+    if (contentLength && !contentLengthSize) return ERROR_INVALID_VALUE;
+    std::vector<HttpRequestHeader> entries;
+    std::string lengthText;
+    {
+        std::lock_guard lock(g_optionsMutex);
+        const auto found = g_objectOptions.find(requestId);
+        if (found == g_objectOptions.end() || found->second.kind != HttpObjectKind::Request) return ERROR_INVALID_ID;
+        auto& snapshot = g_exportedRequestHeaders[requestId];
+        snapshot = found->second.headers;
+        entries.reserve(snapshot.size());
+        for (const auto& header : snapshot) {
+            entries.push_back(HttpRequestHeader{header.first.c_str(), header.second.c_str()});
+        }
+        lengthText = std::to_string(found->second.contentLength);
+    }
+    const auto count = static_cast<std::uint32_t>(entries.size());
+    if (headers) {
+        std::uint32_t capacity = 0;
+        if (!GuestCopyIn_nid_no_patch(&capacity, headerCount, sizeof(capacity))) return ERROR_INVALID_VALUE;
+        if (!HttpGuest::Store(headerCount, count)) return ERROR_INVALID_VALUE;
+        if (capacity < count) return ERROR_OUT_OF_SIZE;
+        if (count > 0 && !GuestCopyOut_nid_no_patch(headers, entries.data(), entries.size() * sizeof(HttpRequestHeader))) return ERROR_INVALID_VALUE;
+    } else {
+        if (!HttpGuest::Store(headerCount, count)) return ERROR_INVALID_VALUE;
+    }
+    if (contentLengthSize) {
+        const std::size_t needed = lengthText.size() + 1;
+        if (contentLength) {
+            std::size_t capacity = 0;
+            if (!GuestCopyIn_nid_no_patch(&capacity, contentLengthSize, sizeof(capacity))) return ERROR_INVALID_VALUE;
+            if (!HttpGuest::Store(contentLengthSize, needed)) return ERROR_INVALID_VALUE;
+            if (capacity < needed) return ERROR_OUT_OF_SIZE;
+            if (!GuestCopyOut_nid_no_patch(contentLength, lengthText.c_str(), needed)) return ERROR_INVALID_VALUE;
+        } else {
+            if (!HttpGuest::Store(contentLengthSize, needed)) return ERROR_INVALID_VALUE;
+        }
+    }
+    return 0;
 }
 
 extern "C" {

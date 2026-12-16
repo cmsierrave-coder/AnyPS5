@@ -14,11 +14,13 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
 constexpr int BeforeInit = static_cast<int>(0x80431001u);
 constexpr int InvalidId = static_cast<int>(0x80431100u);
+constexpr int OutOfSize = static_cast<int>(0x80431104u);
 constexpr int InvalidValue = static_cast<int>(0x804311FEu);
 constexpr int UnknownId = 0x7fff0000;
 constexpr int Network = static_cast<int>(0x80431063u);
@@ -489,10 +491,128 @@ void CheckProxy(int context) {
     Require(sceHttpSetProxy(request, 1, 0, "gone.proxy", 1) == InvalidId, "a deleted request still stored a proxy");
 }
 
+void CheckRequestGetAllHeaders(int context) {
+    const int pattern = sceHttpCreateTemplate(context, "anyps5-agent", 2, 0);
+    Require(sceHttpAddRequestHeader(pattern, "X-One", "alpha", 1) == 0, "add header on template");
+    const int connection = sceHttpCreateConnectionWithURL(pattern, "http://example.com/", 1);
+    const int request = sceHttpCreateRequestWithURL(connection, 0, "http://example.com/a", 42);
+    Require(sceHttpAddRequestHeader(request, "X-Two", "beta", 1) == 0, "add header on request");
+
+    std::uint32_t count = 0;
+    std::size_t lengthSize = 0;
+    Require(sceHttpRequestGetAllHeaders(request, nullptr, &count, nullptr, &lengthSize) == 0, "header count query failed");
+    Require(count == 3, "expected User-Agent, X-One and X-Two");
+    Require(lengthSize == 3, "expected 42 plus terminator");
+
+    std::uint32_t smallCount = 2;
+    std::array<HttpRequestHeader, 4> headers{};
+    Require(sceHttpRequestGetAllHeaders(request, headers.data(), &smallCount, nullptr, nullptr) == OutOfSize && smallCount == 3, "short header buffer did not return OUT_OF_SIZE");
+
+    std::uint32_t fullCount = 4;
+    std::size_t smallLen = 2;
+    char lengthBuf[16]{};
+    Require(sceHttpRequestGetAllHeaders(request, headers.data(), &fullCount, lengthBuf, &smallLen) == OutOfSize && fullCount == 3 && smallLen == 3, "short content length buffer did not return OUT_OF_SIZE");
+
+    std::size_t fullLen = sizeof(lengthBuf);
+    fullCount = 4;
+    Require(sceHttpRequestGetAllHeaders(request, headers.data(), &fullCount, lengthBuf, &fullLen) == 0, "sceHttpRequestGetAllHeaders failed");
+    Require(fullCount == 3 && fullLen == 3 && std::strcmp(lengthBuf, "42") == 0, "unexpected header count or content length");
+    Require(std::strcmp(headers[0].name, "User-Agent") == 0 && std::strcmp(headers[0].value, "anyps5-agent") == 0, "first header mismatch");
+    Require(std::strcmp(headers[1].name, "X-One") == 0 && std::strcmp(headers[1].value, "alpha") == 0, "second header mismatch");
+    Require(std::strcmp(headers[2].name, "X-Two") == 0 && std::strcmp(headers[2].value, "beta") == 0, "third header mismatch");
+
+    Require(sceHttpSetRequestContentLength(request, 123456) == 0, "set content length failed");
+    fullLen = sizeof(lengthBuf);
+    Require(sceHttpRequestGetAllHeaders(request, nullptr, &fullCount, lengthBuf, &fullLen) == 0 && fullLen == 7 && std::strcmp(lengthBuf, "123456") == 0, "updated content length mismatch");
+
+    Require(sceHttpRequestGetAllHeaders(request, nullptr, nullptr, nullptr, nullptr) == InvalidValue, "null headerCount was not refused");
+    Require(sceHttpRequestGetAllHeaders(request, nullptr, &count, lengthBuf, nullptr) == InvalidValue, "contentLength without size was not refused");
+    for (const int id : {pattern, connection, context, UnknownId}) {
+        Require(sceHttpRequestGetAllHeaders(id, nullptr, &count, nullptr, nullptr) == InvalidId, "non-request id was not refused");
+    }
+    Require(sceHttpDeleteRequest(request) == 0 && sceHttpDeleteConnection(connection) == 0 && sceHttpDeleteTemplate(pattern) == 0, "delete failed");
+    Require(sceHttpRequestGetAllHeaders(request, nullptr, &count, nullptr, nullptr) == InvalidId, "deleted request was not refused");
+}
+
+void CheckAuthCacheExportImport(int context) {
+    std::size_t required = 0;
+    Require(sceHttpAuthCacheExport(context, nullptr, 0, &required) == 0 && required == 12, "empty auth cache size query failed");
+    std::vector<std::uint8_t> emptyBlob(required, 0xaa);
+    Require(sceHttpAuthCacheExport(context, emptyBlob.data(), required - 1, &required) == OutOfSize && required == 12, "short auth export buffer did not return OUT_OF_SIZE");
+    Require(sceHttpAuthCacheExport(context, emptyBlob.data(), emptyBlob.size(), &required) == 0 && required == 12, "empty auth export failed");
+    Require(std::memcmp(emptyBlob.data(), "APS5AU1\0", 8) == 0, "auth export magic mismatch");
+
+    auto appendU16 = [](std::vector<std::uint8_t>& out, std::uint16_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xffu));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xffu));
+    };
+    auto appendU32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+        for (int s = 0; s < 32; s += 8) out.push_back(static_cast<std::uint8_t>((v >> s) & 0xffu));
+    };
+    auto appendStr = [&appendU32](std::vector<std::uint8_t>& out, const char* s) {
+        const auto n = static_cast<std::uint32_t>(std::strlen(s));
+        appendU32(out, n);
+        out.insert(out.end(), s, s + n);
+    };
+
+    std::vector<std::uint8_t> blob{'A', 'P', 'S', '5', 'A', 'U', '1', 0};
+    appendU32(blob, 1);
+    appendStr(blob, "example.com");
+    appendU16(blob, 443);
+    appendStr(blob, "api");
+    appendStr(blob, "Basic");
+    appendStr(blob, "user");
+    appendStr(blob, "pass");
+
+    Require(sceHttpAuthCacheImport(context, blob.data(), blob.size()) == 0, "valid auth import failed");
+    std::size_t exportedSize = 0;
+    Require(sceHttpAuthCacheExport(context, nullptr, 0, &exportedSize) == 0 && exportedSize == blob.size(), "populated auth export size mismatch");
+    std::vector<std::uint8_t> roundTrip(exportedSize, 0);
+    Require(sceHttpAuthCacheExport(context, roundTrip.data(), roundTrip.size(), &exportedSize) == 0 && roundTrip == blob, "auth export round-trip mismatch");
+
+    std::vector<std::uint8_t> truncated(blob.begin(), blob.end() - 1);
+    Require(sceHttpAuthCacheImport(context, truncated.data(), truncated.size()) == InvalidValue, "truncated auth blob was accepted");
+    std::vector<std::uint8_t> trailing = blob;
+    trailing.push_back(0);
+    Require(sceHttpAuthCacheImport(context, trailing.data(), trailing.size()) == InvalidValue, "trailing auth blob was accepted");
+    std::vector<std::uint8_t> badMagic = blob;
+    badMagic[0] = 'X';
+    Require(sceHttpAuthCacheImport(context, badMagic.data(), badMagic.size()) == InvalidValue, "bad magic auth blob was accepted");
+    Require(sceHttpAuthCacheImport(context, nullptr, blob.size()) == InvalidValue, "null auth import buffer was accepted");
+    Require(sceHttpAuthCacheImport(context, blob.data(), (1u << 20) + 1) == OutOfSize, "oversized auth import was accepted");
+
+    Require(sceHttpAuthCacheExport(context, roundTrip.data(), roundTrip.size(), &exportedSize) == 0 && roundTrip == blob, "failed import modified existing auth cache");
+    Require(sceHttpAuthCacheFlush(context) == 0, "auth flush failed");
+    Require(sceHttpAuthCacheExport(context, nullptr, 0, &exportedSize) == 0 && exportedSize == 12, "auth flush did not clear cache");
+    Require(sceHttpAuthCacheExport(context, nullptr, 0, nullptr) == InvalidValue, "null requiredSize was accepted");
+    Require(sceHttpAuthCacheExport(UnknownId, nullptr, 0, &required) == InvalidId && sceHttpAuthCacheImport(UnknownId, blob.data(), blob.size()) == InvalidId, "unknown context was accepted for auth cache");
+}
+
+void CheckDbgGetConnectionStat(int context) {
+    const int pattern = sceHttpCreateTemplate(context, "anyps5-test", 2, 0);
+    const int connection = sceHttpCreateConnectionWithURL(pattern, "http://example.com/", 1);
+    HttpConnectionStat stat{{1, 2, 3, 4}};
+    Require(sceHttpDbgGetConnectionStat(connection, &stat) == 0, "sceHttpDbgGetConnectionStat failed");
+    Require(stat.words[0] == 0 && stat.words[1] == 0 && stat.words[2] == 0 && stat.words[3] == 0, "sceHttpDbgGetConnectionStat did not zero stat");
+    Require(sceHttpDbgGetConnectionStat(connection, nullptr) == InvalidValue, "null stat was accepted");
+    Require(sceHttpDbgGetConnectionStat(UnknownId, &stat) == InvalidId, "unknown connection was accepted");
+    Require(sceHttpDeleteConnection(connection) == 0 && sceHttpDeleteTemplate(pattern) == 0, "delete failed");
+    Require(sceHttpDbgGetConnectionStat(connection, &stat) == InvalidId, "deleted connection was accepted");
+}
+
 }
 
 int main() {
     Require(sceHttpSetDelayBuildRequestEnabled(UnknownId, 1) == BeforeInit, "delay build request was taken before sceHttpInit");
+    {
+        std::uint32_t preCount = 0;
+        std::size_t preReq = 0;
+        HttpConnectionStat preStat{};
+        Require(sceHttpRequestGetAllHeaders(UnknownId, nullptr, &preCount, nullptr, nullptr) == BeforeInit, "sceHttpRequestGetAllHeaders succeeded before init");
+        Require(sceHttpAuthCacheExport(UnknownId, nullptr, 0, &preReq) == BeforeInit, "sceHttpAuthCacheExport succeeded before init");
+        Require(sceHttpAuthCacheImport(UnknownId, "APS5AU1\0", 8) == BeforeInit, "sceHttpAuthCacheImport succeeded before init");
+        Require(sceHttpDbgGetConnectionStat(UnknownId, &preStat) == BeforeInit, "sceHttpDbgGetConnectionStat succeeded before init");
+    }
     const int context = sceHttpInit_nid_postfix(1, 1, 0x10000);
     Require(context > 0, "sceHttpInit failed");
     CheckAutoRedirect(context);
@@ -507,6 +627,9 @@ int main() {
     CheckOfflineSetters(context);
     CheckUnsentRequest(context);
     CheckRequestHeaders(context);
+    CheckRequestGetAllHeaders(context);
+    CheckAuthCacheExportImport(context);
+    CheckDbgGetConnectionStat(context);
     CheckSetterArguments(context);
     Require(sceHttpTerm_nid_postfix(context) == 0, "sceHttpTerm failed");
     Require(sceHttpSetDefaultAcceptEncodingGZIPEnabled(context, 1) == BeforeInit, "a gzip default was taken before sceHttpInit");
